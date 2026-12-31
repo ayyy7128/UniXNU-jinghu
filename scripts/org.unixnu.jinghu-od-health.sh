@@ -1,5 +1,7 @@
 #!/bin/sh
-# Self-healing watchdog for Xiaomi Pad 7 Ultra (jinghu) macOS 27.3:
+# Self-healing watchdog & first-boot ESP staging bootstrap for Xiaomi Pad 7 Ultra (jinghu) macOS 27.3:
+#   0. Runs org.unixnu.jinghu-esp-bootstrap.pl on boot to import any Android/WoA-staged
+#      firmware/TA/DL-models/ISP/overlay files from ESP and immediately clean them from ESP.
 #   1. Early-boot opendirectoryd SystemCache refresh wedges (UID 501 / _trustd)
 #      that stall getpwuid/getpwnam and deadlock dasd/cloudd/accountsd/akd.
 #   2. Early-boot iconservicesagent ClearCacheOperation <-> tccd.system sandbox
@@ -7,6 +9,12 @@
 #      System Settings tabs (About, Wi-Fi, Network, Control Center, etc.).
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 LOG=/var/log/jinghu-od-health.log
+
+# Step 0: Run idempotent ESP staging importer & post-import ESP cleaner (2s after launch)
+if [ -x /Library/PrivilegedHelperTools/org.unixnu.jinghu-esp-bootstrap.pl ]; then
+    sleep 2
+    /usr/bin/perl /Library/PrivilegedHelperTools/org.unixnu.jinghu-esp-bootstrap.pl --log "$LOG" >/dev/null 2>&1 || true
+fi
 
 RESTART_WHITELIST="dasd cloudd accountsd secd akd bird apsd coreduetd duetexpertd nsurlsessiond"
 
