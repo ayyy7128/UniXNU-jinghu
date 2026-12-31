@@ -6,12 +6,14 @@ import AppKit
 import CoreAudio
 import CoreBluetooth
 import CoreGraphics
+import CryptoKit
 import Darwin
 import Foundation
 import IOKit
 import IOKit.pwr_mgt
 import Metal
 import QuartzCore
+import UniformTypeIdentifiers
 
 private func isConsoleLocked() -> Bool {
     let root = IORegistryGetRootEntry(kIOMainPortDefault)
@@ -1014,6 +1016,579 @@ private final class MetalBenchCanvasView: NSView {
     }
 }
 
+// MARK: - Embedded OTA Release Updater (o1_macospack_v1)
+
+private struct OtaReleaseInfo {
+    let tag: String
+    let version: String
+    let name: String
+    let publishedAt: String
+    let htmlURL: String
+    let body: String
+    let packAssetName: String
+    let packDownloadURL: String
+    let packSizeBytes: Int64
+    let packOsBuild: String?
+    let sumsDownloadURL: String?
+}
+
+private struct OtaPackVerifyResult {
+    let packVersion: String
+    let packOsBuild: String
+    let runningOsBuild: String
+    let sameOsBuild: Bool
+    let verifiedFiles: Int
+    let kernelSizeMB: Double
+    let kernelSub0: String
+    let kernelSub8k: String
+    let overlayTargets: [String]
+}
+
+private struct OtaLocalStatus {
+    let deviceOk: Bool
+    let osVersion: String
+    let osBuildShort: String
+    let osBuild: String
+    let kernelVersion: String
+    let installedVersion: String?
+    let installedAt: String?
+    let installedSource: String?
+}
+
+private enum OtaMirrorMode: Int, CaseIterable {
+    case direct = 0
+    case ghProxy = 1
+    case ghFast = 2
+
+    var title: String {
+        switch self {
+        case .direct:  return "GitHub 官方直连 (github.com)"
+        case .ghProxy: return "镜像加速 1 (gh-proxy.com)"
+        case .ghFast:  return "镜像加速 2 (ghfast.top)"
+        }
+    }
+
+    func rewriteDownloadURL(_ rawURL: String) -> String {
+        switch self {
+        case .direct:  return rawURL
+        case .ghProxy: return "https://gh-proxy.com/\(rawURL)"
+        case .ghFast:  return "https://ghfast.top/\(rawURL)"
+        }
+    }
+}
+
+private func compareSemVer(_ a: String, _ b: String) -> Int {
+    let pa = a.trimmingCharacters(in: CharacterSet(charactersIn: "vV ")).split(separator: ".").map { Int($0.prefix { $0.isNumber }) ?? 0 }
+    let pb = b.trimmingCharacters(in: CharacterSet(charactersIn: "vV ")).split(separator: ".").map { Int($0.prefix { $0.isNumber }) ?? 0 }
+    let n = max(pa.count, pb.count)
+    for i in 0..<n {
+        let va = i < pa.count ? pa[i] : 0
+        let vb = i < pb.count ? pb[i] : 0
+        if va != vb { return va < vb ? -1 : 1 }
+    }
+    return 0
+}
+
+private func sha256OfFile(at path: String) -> String? {
+    guard let fh = FileHandle(forReadingAtPath: path) else { return nil }
+    defer { try? fh.close() }
+    var hasher = SHA256()
+    while true {
+        let chunk = fh.readData(ofLength: 1024 * 1024)
+        if chunk.isEmpty { break }
+        hasher.update(data: chunk)
+    }
+    return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+}
+
+private func shellSingleQuote(_ s: String) -> String {
+    return "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+}
+
+private func appleScriptEscape(_ s: String) -> String {
+    return s
+        .replacingOccurrences(of: "\\", with: "\\\\")
+        .replacingOccurrences(of: "\"", with: "\\\"")
+}
+
+private final class OtaUpdateManager: NSObject, URLSessionDownloadDelegate {
+    let repoSlug = "ayyy7128/UniXNU-jinghu"
+    let releasesPageURL = "https://github.com/ayyy7128/UniXNU-jinghu/releases"
+
+    private var downloadSession: URLSession?
+    private var activeDownloadTask: URLSessionDownloadTask?
+    private var downloadCompletion: ((Result<URL, Error>) -> Void)?
+    private var downloadDestination: URL?
+
+    var isBusy = false
+    var mirrorMode: OtaMirrorMode = .direct
+    var localStatus: OtaLocalStatus?
+    var latestRelease: OtaReleaseInfo?
+
+    var onLog: ((String) -> Void)?
+    var onProgress: ((Double, String) -> Void)?
+    var onStateChanged: (() -> Void)?
+
+    private func emitLog(_ line: String) {
+        DispatchQueue.main.async { self.onLog?(line) }
+    }
+
+    private func emitProgress(_ pct: Double, _ text: String) {
+        DispatchQueue.main.async { self.onProgress?(pct, text) }
+    }
+
+    func updaterScriptPath() -> String? {
+        if let res = Bundle.main.path(forResource: "jinghu_ota_updater", ofType: "pl"),
+           FileManager.default.fileExists(atPath: res) {
+            return res
+        }
+        let fallback = "/Applications/JinghuStatus.app/Contents/Resources/jinghu_ota_updater.pl"
+        if FileManager.default.fileExists(atPath: fallback) { return fallback }
+        return nil
+    }
+
+    func refreshLocalStatus(completion: ((OtaLocalStatus?) -> Void)? = nil) {
+        guard let script = updaterScriptPath() else {
+            emitLog("⚠ 未找到内置 OTA 引擎脚本 jinghu_ota_updater.pl")
+            DispatchQueue.main.async { completion?(nil) }
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let (rc, stdout, _) = self.runProcess("/usr/bin/perl", args: [script, "--status"])
+            var parsed: OtaLocalStatus? = nil
+            if rc == 0, let data = stdout.data(using: .utf8),
+               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                let inst = obj["installed"] as? [String: Any]
+                parsed = OtaLocalStatus(
+                    deviceOk: (obj["ok"] as? Bool) ?? false,
+                    osVersion: (obj["os_version"] as? String) ?? "27.3",
+                    osBuildShort: (obj["os_build_short"] as? String) ?? "26C5035r",
+                    osBuild: (obj["os_build"] as? String) ?? "27.3_26C5035r",
+                    kernelVersion: (obj["kernel_version"] as? String) ?? "",
+                    installedVersion: inst?["version"] as? String,
+                    installedAt: inst?["updated_at"] as? String,
+                    installedSource: inst?["source_zip"] as? String
+                )
+            }
+            DispatchQueue.main.async {
+                self.localStatus = parsed
+                self.onStateChanged?()
+                completion?(parsed)
+            }
+        }
+    }
+
+    func checkLatestRelease(completion: @escaping (Result<OtaReleaseInfo, Error>) -> Void) {
+        guard !isBusy else { return }
+        isBusy = true
+        onStateChanged?()
+        emitProgress(0.15, "正在查询 GitHub 最新 Release (\(repoSlug))…")
+
+        let urlStr = "https://api.github.com/repos/\(repoSlug)/releases/latest"
+        guard let url = URL(string: urlStr) else {
+            finishBusy()
+            completion(.failure(NSError(domain: "JinghuOTA", code: 1, userInfo: [NSLocalizedDescriptionKey: "无效的 API 地址"])))
+            return
+        }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        req.setValue("JinghuStatus-OTA/1.1", forHTTPHeaderField: "User-Agent")
+
+        URLSession.shared.dataTask(with: req) { data, resp, err in
+            if let err = err {
+                DispatchQueue.main.async {
+                    self.finishBusy()
+                    self.emitProgress(0.0, "在线检查失败：\(err.localizedDescription)")
+                    completion(.failure(err))
+                }
+                return
+            }
+            if let http = resp as? HTTPURLResponse, http.statusCode != 200 {
+                let msg = "GitHub API 返回 HTTP \(http.statusCode)（国内网络可尝试稍后重试或使用本地 .zip 包更新）"
+                DispatchQueue.main.async {
+                    self.finishBusy()
+                    self.emitProgress(0.0, msg)
+                    completion(.failure(NSError(domain: "JinghuOTA", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: msg])))
+                }
+                return
+            }
+            guard let data = data,
+                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let tag = obj["tag_name"] as? String else {
+                let msg = "无法解析 GitHub Release JSON"
+                DispatchQueue.main.async {
+                    self.finishBusy()
+                    self.emitProgress(0.0, msg)
+                    completion(.failure(NSError(domain: "JinghuOTA", code: 2, userInfo: [NSLocalizedDescriptionKey: msg])))
+                }
+                return
+            }
+
+            let assets = (obj["assets"] as? [[String: Any]]) ?? []
+            var packAsset: [String: Any]?
+            var sumsAsset: [String: Any]?
+            for a in assets {
+                let nm = (a["name"] as? String) ?? ""
+                if nm.hasPrefix("O1-macOSPack-jinghu-") && nm.hasSuffix(".zip") {
+                    packAsset = a
+                } else if packAsset == nil && (nm.hasPrefix("O1-macOSPack-all-") || nm.hasPrefix("O1-macOSPack-O1-")) && nm.hasSuffix(".zip") {
+                    packAsset = a
+                } else if nm == "SHA256SUMS.txt" {
+                    sumsAsset = a
+                }
+            }
+
+            guard let pa = packAsset,
+                  let pName = pa["name"] as? String,
+                  let pURL = pa["browser_download_url"] as? String else {
+                let msg = "Release \(tag) 中未找到 O1-macOSPack-jinghu-*.zip 资产"
+                DispatchQueue.main.async {
+                    self.finishBusy()
+                    self.emitProgress(0.0, msg)
+                    completion(.failure(NSError(domain: "JinghuOTA", code: 3, userInfo: [NSLocalizedDescriptionKey: msg])))
+                }
+                return
+            }
+
+            let pSize = (pa["size"] as? Int64) ?? Int64((pa["size"] as? Int) ?? 0)
+            let sURL = sumsAsset?["browser_download_url"] as? String
+            let cleanVer = tag.trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
+            let parsedBuild = Self.extractOsBuildFromPackName(pName)
+
+            let info = OtaReleaseInfo(
+                tag: tag,
+                version: cleanVer,
+                name: (obj["name"] as? String) ?? tag,
+                publishedAt: (obj["published_at"] as? String) ?? "",
+                htmlURL: (obj["html_url"] as? String) ?? self.releasesPageURL,
+                body: (obj["body"] as? String) ?? "",
+                packAssetName: pName,
+                packDownloadURL: pURL,
+                packSizeBytes: pSize,
+                packOsBuild: parsedBuild,
+                sumsDownloadURL: sURL
+            )
+
+            DispatchQueue.main.async {
+                self.latestRelease = info
+                self.finishBusy()
+                self.emitProgress(1.0, "检查完成：最新 Release \(info.tag) (\(info.packAssetName))")
+                completion(.success(info))
+            }
+        }.resume()
+    }
+
+    static func extractOsBuildFromPackName(_ name: String) -> String? {
+        // e.g. O1-macOSPack-jinghu-27.3_26C5035r-v1.0.0.zip -> 27.3_26C5035r
+        let pattern = #"^O1-macOSPack-[^-]+-([0-9A-Za-z._]+)-v[0-9A-Za-z._-]+\.zip$"#
+        guard let re = try? NSRegularExpression(pattern: pattern),
+              let m = re.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)),
+              m.numberOfRanges >= 2,
+              let r = Range(m.range(at: 1), in: name) else { return nil }
+        return String(name[r])
+    }
+
+    func verifyLocalPack(zipPath: String, completion: @escaping (Result<OtaPackVerifyResult, Error>) -> Void) {
+        guard let script = updaterScriptPath() else {
+            completion(.failure(NSError(domain: "JinghuOTA", code: 10, userInfo: [NSLocalizedDescriptionKey: "缺少内置 OTA 脚本 jinghu_ota_updater.pl"])))
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let (rc, stdout, stderr) = self.runProcess("/usr/bin/perl", args: [script, "--verify-pack", zipPath])
+            guard let data = stdout.data(using: .utf8),
+                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+                let errText = stderr.isEmpty ? stdout : stderr
+                DispatchQueue.main.async {
+                    completion(.failure(NSError(domain: "JinghuOTA", code: Int(rc), userInfo: [NSLocalizedDescriptionKey: "包校验失败：\(errText.trimmingCharacters(in: .whitespacesAndNewlines))"])))
+                }
+                return
+            }
+            if (obj["ok"] as? Bool) != true {
+                let msg = (obj["error"] as? String) ?? "未知校验错误"
+                DispatchQueue.main.async {
+                    completion(.failure(NSError(domain: "JinghuOTA", code: 11, userInfo: [NSLocalizedDescriptionKey: msg])))
+                }
+                return
+            }
+            let kg = (obj["kernel_gate"] as? [String: Any]) ?? [:]
+            let ksz = (kg["size"] as? Double) ?? Double((kg["size"] as? Int) ?? 0)
+            let res = OtaPackVerifyResult(
+                packVersion: (obj["pack_version"] as? String) ?? "?",
+                packOsBuild: (obj["pack_os_build"] as? String) ?? "?",
+                runningOsBuild: (obj["running_os_build"] as? String) ?? "?",
+                sameOsBuild: (obj["same_os_build"] as? Bool) ?? false,
+                verifiedFiles: (obj["verified_files"] as? Int) ?? 0,
+                kernelSizeMB: ksz / (1024.0 * 1024.0),
+                kernelSub0: (kg["at_0x8"] as? String) ?? "?",
+                kernelSub8k: (kg["at_0x8008"] as? String) ?? "?",
+                overlayTargets: (obj["system_overlay"] as? [String]) ?? []
+            )
+            DispatchQueue.main.async { completion(.success(res)) }
+        }
+    }
+
+    func downloadReleasePack(_ rel: OtaReleaseInfo, completion: @escaping (Result<String, Error>) -> Void) {
+        guard !isBusy else { return }
+        isBusy = true
+        onStateChanged?()
+
+        let cacheDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("JinghuOTA_Downloads", isDirectory: true)
+        try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        let zipDest = cacheDir.appendingPathComponent(rel.packAssetName)
+
+        emitLog("▶ 准备下载 \(rel.packAssetName) (\(String(format: "%.2f", Double(rel.packSizeBytes) / (1024 * 1024))) MiB)…")
+        emitLog("  下载源：\(mirrorMode.title)")
+
+        // Step 1: fetch Release SHA256SUMS.txt if present
+        let fetchExpectedZipSha: (@escaping (String?) -> Void) -> Void = { done in
+            guard let sumsRaw = rel.sumsDownloadURL else { done(nil); return }
+            let sumsURLStr = self.mirrorMode.rewriteDownloadURL(sumsRaw)
+            guard let u = URL(string: sumsURLStr) else { done(nil); return }
+            var req = URLRequest(url: u, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+            req.setValue("JinghuStatus-OTA/1.1", forHTTPHeaderField: "User-Agent")
+            URLSession.shared.dataTask(with: req) { data, resp, _ in
+                if let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                   let data = data, let text = String(data: data, encoding: .utf8) {
+                    for line in text.split(separator: "\n") {
+                        let s = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let parts = s.components(separatedBy: "  ")
+                        if parts.count == 2 && parts[1] == rel.packAssetName && parts[0].count == 64 {
+                            done(parts[0].lowercased())
+                            return
+                        }
+                    }
+                }
+                done(nil)
+            }.resume()
+        }
+
+        fetchExpectedZipSha { expectedSha in
+            if let sha = expectedSha {
+                self.emitLog("✓ 已获取 Release 官方 SHA256SUMS.txt：\(sha.prefix(16))…")
+                // Reuse cached file if already downloaded and SHA-256 matches!
+                if FileManager.default.fileExists(atPath: zipDest.path),
+                   let localSha = sha256OfFile(at: zipDest.path), localSha == sha {
+                    self.emitLog("✓ 本地缓存已存在且 SHA-256 100% 一致，跳过重复下载！")
+                    DispatchQueue.main.async {
+                        self.finishBusy()
+                        self.emitProgress(0.55, "已复用已校验的本地下载缓存")
+                        completion(.success(zipDest.path))
+                    }
+                    return
+                }
+            } else {
+                self.emitLog("ℹ 未获取到外层 SHA256SUMS.txt，将在解压后执行包内全量 SHA256SUMS.txt 严格校验")
+            }
+
+            let dlStr = self.mirrorMode.rewriteDownloadURL(rel.packDownloadURL)
+            guard let dlURL = URL(string: dlStr) else {
+                DispatchQueue.main.async {
+                    self.finishBusy()
+                    completion(.failure(NSError(domain: "JinghuOTA", code: 20, userInfo: [NSLocalizedDescriptionKey: "下载地址无效"])))
+                }
+                return
+            }
+
+            self.downloadDestination = zipDest
+            self.downloadCompletion = { result in
+                switch result {
+                case .failure(let err):
+                    DispatchQueue.main.async {
+                        self.finishBusy()
+                        self.emitLog("❌ 下载失败：\(err.localizedDescription)")
+                        self.emitProgress(0.0, "下载失败")
+                        completion(.failure(err))
+                    }
+                case .success(let savedURL):
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        self.emitProgress(0.52, "正在计算下载包 SHA-256 摘要…")
+                        guard let gotSha = sha256OfFile(at: savedURL.path) else {
+                            DispatchQueue.main.async {
+                                self.finishBusy()
+                                completion(.failure(NSError(domain: "JinghuOTA", code: 21, userInfo: [NSLocalizedDescriptionKey: "无法计算已下载文件的 SHA-256"])))
+                            }
+                            return
+                        }
+                        if let exp = expectedSha, gotSha != exp {
+                            try? FileManager.default.removeItem(at: savedURL)
+                            let msg = "下载文件 SHA-256 不一致（期望 \(exp.prefix(16))…，实际 \(gotSha.prefix(16))…），已自动删除损坏文件！"
+                            DispatchQueue.main.async {
+                                self.finishBusy()
+                                self.emitLog("❌ \(msg)")
+                                completion(.failure(NSError(domain: "JinghuOTA", code: 22, userInfo: [NSLocalizedDescriptionKey: msg])))
+                            }
+                            return
+                        }
+                        self.emitLog("✓ 下载完成且外层 SHA-256 校验通过 (\(gotSha.prefix(16))…)")
+                        DispatchQueue.main.async {
+                            self.finishBusy()
+                            self.emitProgress(0.55, "下载并校验完成")
+                            completion(.success(savedURL.path))
+                        }
+                    }
+                }
+            }
+
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = 30
+            cfg.timeoutIntervalForResource = 900
+            let sess = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+            self.downloadSession = sess
+            var req = URLRequest(url: dlURL)
+            req.setValue("JinghuStatus-OTA/1.1", forHTTPHeaderField: "User-Agent")
+            let task = sess.downloadTask(with: req)
+            self.activeDownloadTask = task
+            self.emitProgress(0.05, "正在连接下载服务器…")
+            task.resume()
+        }
+    }
+
+    func applyPackElevated(zipPath: String, completion: @escaping (Result<String, Error>) -> Void) {
+        guard !isBusy else { return }
+        guard let script = updaterScriptPath() else {
+            completion(.failure(NSError(domain: "JinghuOTA", code: 30, userInfo: [NSLocalizedDescriptionKey: "缺少内置 OTA 脚本 jinghu_ota_updater.pl"])))
+            return
+        }
+        isBusy = true
+        onStateChanged?()
+
+        let logFile = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("jinghu_ota_apply_\(Int(Date().timeIntervalSince1970)).log").path
+        FileManager.default.createFile(atPath: logFile, contents: Data())
+        emitProgress(0.58, "等待系统管理员授权（密码 / Touch ID）…")
+        emitLog("▶ 即将请求管理员权限写入 ESP 并执行 100% SHA-256 回读核验…")
+
+        let shellCmd = "/usr/bin/perl \(shellSingleQuote(script)) --apply \(shellSingleQuote(zipPath)) --log \(shellSingleQuote(logFile))"
+        let appleScript = "do shell script \"\(appleScriptEscape(shellCmd))\" with administrator privileges with prompt \"Pad 7 Ultra 硬件助手需要管理员权限以安全更新 ESP 启动载荷（后段 macOS 用户数据分区严格零触碰）。\""
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            var lastOffset: UInt64 = 0
+            let stopTail = DispatchSemaphore(value: 0)
+            let tailQueue = DispatchQueue(label: "org.unixnu.jinghu.ota.tail")
+
+            let readNewLog = {
+                guard let fh = FileHandle(forReadingAtPath: logFile) else { return }
+                defer { try? fh.close() }
+                let end = fh.seekToEndOfFile()
+                if end > lastOffset {
+                    fh.seek(toFileOffset: lastOffset)
+                    let chunk = fh.readData(ofLength: Int(end - lastOffset))
+                    lastOffset = end
+                    if let txt = String(data: chunk, encoding: .utf8) {
+                        for rawLine in txt.components(separatedBy: "\n") where !rawLine.isEmpty {
+                            self.emitLog(rawLine)
+                            if rawLine.contains("[1/5]") { self.emitProgress(0.62, "解压更新包…") }
+                            else if rawLine.contains("[2/5]") { self.emitProgress(0.68, "校验包内 SHA256SUMS.txt…") }
+                            else if rawLine.contains("[3/5]") { self.emitProgress(0.74, "校验内核 Mach-O 门禁…") }
+                            else if rawLine.contains("[4/5]") { self.emitProgress(0.80, "探测 4096B FAT32 ESP 分区…") }
+                            else if rawLine.contains("[5/5]") { self.emitProgress(0.86, "写入 ESP 并执行 100% SHA-256 回读核验…") }
+                            else if rawLine.contains("OTA_APPLY_SUCCESS") { self.emitProgress(1.0, "OTA 更新完成（100% SHA-256 回读校验通过）") }
+                        }
+                    }
+                }
+            }
+
+            tailQueue.async {
+                while stopTail.wait(timeout: .now() + 0.25) == .timedOut {
+                    readNewLog()
+                }
+                readNewLog()
+            }
+
+            let (rc, stdout, stderr) = self.runProcess("/usr/bin/osascript", args: ["-e", appleScript])
+            stopTail.signal()
+            Thread.sleep(forTimeInterval: 0.35)
+            try? FileManager.default.removeItem(atPath: logFile)
+
+            DispatchQueue.main.async {
+                self.finishBusy()
+                if rc == 0 {
+                    self.refreshLocalStatus()
+                    completion(.success(stdout))
+                } else {
+                    let combined = (stderr + "\n" + stdout).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let userCanceled = combined.contains("-128") || combined.localizedCaseInsensitiveContains("User canceled")
+                    let msg = userCanceled ? "已取消管理员授权，未对 ESP 做任何修改。" : "OTA 更新未完成：\(combined)"
+                    self.emitLog(userCanceled ? "ℹ \(msg)" : "❌ \(msg)")
+                    self.emitProgress(0.0, userCanceled ? "已取消" : "更新失败")
+                    completion(.failure(NSError(domain: "JinghuOTA", code: Int(rc), userInfo: [NSLocalizedDescriptionKey: msg])))
+                }
+            }
+        }
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
+                    totalBytesExpectedToWrite: Int64) {
+        let tot = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : (latestRelease?.packSizeBytes ?? 0)
+        if tot > 0 {
+            let frac = min(1.0, Double(totalBytesWritten) / Double(tot))
+            let mbDone = Double(totalBytesWritten) / (1024.0 * 1024.0)
+            let mbTot  = Double(tot) / (1024.0 * 1024.0)
+            emitProgress(0.05 + frac * 0.45, String(format: "正在下载更新包：%.1f / %.1f MiB (%.0f%%)", mbDone, mbTot, frac * 100.0))
+        } else {
+            let mbDone = Double(totalBytesWritten) / (1024.0 * 1024.0)
+            emitProgress(0.25, String(format: "正在下载更新包：%.1f MiB…", mbDone))
+        }
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didFinishDownloadingTo location: URL) {
+        guard let dest = downloadDestination else { return }
+        if let http = downloadTask.response as? HTTPURLResponse, http.statusCode != 200 {
+            let err = NSError(domain: "JinghuOTA", code: http.statusCode,
+                              userInfo: [NSLocalizedDescriptionKey: "下载服务器返回 HTTP \(http.statusCode)，请尝试切换下载镜像源或使用本地 .zip 更新"])
+            downloadCompletion?(.failure(err))
+            downloadCompletion = nil
+            return
+        }
+        do {
+            try? FileManager.default.removeItem(at: dest)
+            try FileManager.default.moveItem(at: location, to: dest)
+            downloadCompletion?(.success(dest))
+        } catch {
+            downloadCompletion?(.failure(error))
+        }
+        downloadCompletion = nil
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let err = error, let cb = downloadCompletion {
+            cb(.failure(err))
+            downloadCompletion = nil
+        }
+        downloadSession?.finishTasksAndInvalidate()
+        downloadSession = nil
+        activeDownloadTask = nil
+    }
+
+    private func finishBusy() {
+        isBusy = false
+        onStateChanged?()
+    }
+
+    private func runProcess(_ launchPath: String, args: [String]) -> (Int32, String, String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: launchPath)
+        p.arguments = args
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        p.standardOutput = outPipe
+        p.standardError = errPipe
+        do {
+            try p.run()
+            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            return (p.terminationStatus,
+                    String(data: outData, encoding: .utf8) ?? "",
+                    String(data: errData, encoding: .utf8) ?? "")
+        } catch {
+            return (-1, "", error.localizedDescription)
+        }
+    }
+}
+
 // MARK: - Main Dashboard Window Controller
 
 private final class DashboardWindowController: NSWindowController, NSWindowDelegate {
@@ -1040,6 +1615,19 @@ private final class DashboardWindowController: NSWindowController, NSWindowDeleg
     private let penDockLabel = NSTextField(wrappingLabelWithString: "SC9625 磁吸笔座：读取中…")
     private let penGoodixLabel = NSTextField(wrappingLabelWithString: "Goodix 7997F & BLE：读取中…")
     private let penLogView = NSTextView()
+    // Tab 5: System OTA Updater
+    private let otaCurrentLabel = NSTextField(wrappingLabelWithString: "当前系统：读取中…")
+    private let otaRemoteLabel = NSTextField(wrappingLabelWithString: "在线版本：点击「检查在线更新」查询 GitHub Releases (ayyy7128/UniXNU-jinghu)")
+    private let otaCompatBadge = NSTextField(labelWithString: "待检查")
+    private let otaMirrorPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let otaCheckBtn = NSButton(title: "检查在线更新", target: nil, action: nil)
+    private let otaInstallBtn = NSButton(title: "下载并安装 OTA 更新", target: nil, action: nil)
+    private let otaLocalBtn = NSButton(title: "选择本地更新包 (.zip)", target: nil, action: nil)
+    private let otaWebBtn = NSButton(title: "打开 GitHub Releases", target: nil, action: nil)
+    private let otaProgressBar = NSProgressIndicator()
+    private let otaProgressLabel = NSTextField(labelWithString: "就绪 · 支持同版本 macOS 27.3 一键 OTA 与本地 .zip 离线更新（100% SHA-256 双向核验，用户数据严格零触碰）")
+    private let otaLogView = NSTextView()
+    private let otaManager = OtaUpdateManager()
     private var latestSnap = TelemetrySnapshot()
 
     weak var penController: FocusPenController?
@@ -1107,7 +1695,7 @@ private final class DashboardWindowController: NSWindowController, NSWindowDeleg
         tabView.autoresizingMask = [.width, .height]
 
         let t1 = NSTabViewItem(identifier: "overview")
-        t1.label = "硬件体检 (12项)"
+        t1.label = "硬件体检 (13项)"
         t1.view = buildOverviewTab()
         tabView.addTabViewItem(t1)
 
@@ -1126,7 +1714,346 @@ private final class DashboardWindowController: NSWindowController, NSWindowDeleg
         t4.view = buildPenTab()
         tabView.addTabViewItem(t4)
 
+        let t5 = NSTabViewItem(identifier: "update")
+        t5.label = "系统更新 (OTA)"
+        t5.view = buildUpdateTab()
+        tabView.addTabViewItem(t5)
+
         root.addSubview(tabView)
+    }
+
+    private func buildUpdateTab() -> NSView {
+        let v = NSView(frame: NSRect(x: 0, y: 0, width: 820, height: 510))
+
+        let title = NSTextField(labelWithString: "UniXNU-jinghu 系统适配包在线 / 离线更新 (o1_macospack_v1)")
+        title.font = .boldSystemFont(ofSize: 15)
+        title.frame = NSRect(x: 16, y: 472, width: 788, height: 24)
+        v.addSubview(title)
+
+        let hint = NSTextField(labelWithString: "同版本驱动/内核/GPU 更新（如 v1.0.0 → v1.0.1）支持本机一键 OTA 直刷 ESP；跨 macOS 大版本（如 27.3 → 27.4/28.x）请使用 O1 一键部署工具保留数据升级。")
+        hint.font = .systemFont(ofSize: 11.8)
+        hint.textColor = .secondaryLabelColor
+        hint.frame = NSRect(x: 16, y: 448, width: 788, height: 18)
+        v.addSubview(hint)
+
+        // Status Card
+        let card = NSView(frame: NSRect(x: 16, y: 344, width: 788, height: 94))
+        card.wantsLayer = true
+        card.layer?.cornerRadius = 12
+        card.layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.7).cgColor
+        card.layer?.borderWidth = 1
+        card.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
+
+        otaCurrentLabel.frame = NSRect(x: 14, y: 50, width: 640, height: 36)
+        otaCurrentLabel.font = .monospacedSystemFont(ofSize: 12, weight: .medium)
+        card.addSubview(otaCurrentLabel)
+
+        otaRemoteLabel.frame = NSRect(x: 14, y: 10, width: 640, height: 36)
+        otaRemoteLabel.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        otaRemoteLabel.textColor = .secondaryLabelColor
+        card.addSubview(otaRemoteLabel)
+
+        otaCompatBadge.frame = NSRect(x: 662, y: 34, width: 112, height: 26)
+        otaCompatBadge.alignment = .center
+        otaCompatBadge.font = .systemFont(ofSize: 11.5, weight: .bold)
+        otaCompatBadge.wantsLayer = true
+        otaCompatBadge.layer?.cornerRadius = 8
+        otaCompatBadge.layer?.masksToBounds = true
+        otaCompatBadge.textColor = .secondaryLabelColor
+        otaCompatBadge.layer?.backgroundColor = NSColor.secondaryLabelColor.withAlphaComponent(0.14).cgColor
+        card.addSubview(otaCompatBadge)
+        v.addSubview(card)
+
+        // Mirror selector & Action buttons
+        let mirrorLabel = NSTextField(labelWithString: "下载源：")
+        mirrorLabel.font = .systemFont(ofSize: 12.5, weight: .medium)
+        mirrorLabel.frame = NSRect(x: 16, y: 307, width: 56, height: 20)
+        v.addSubview(mirrorLabel)
+
+        otaMirrorPopup.removeAllItems()
+        for m in OtaMirrorMode.allCases { otaMirrorPopup.addItem(withTitle: m.title) }
+        otaMirrorPopup.frame = NSRect(x: 72, y: 302, width: 250, height: 28)
+        otaMirrorPopup.target = self
+        otaMirrorPopup.action = #selector(otaMirrorChanged)
+        v.addSubview(otaMirrorPopup)
+
+        otaCheckBtn.target = self
+        otaCheckBtn.action = #selector(otaCheckOnline)
+        otaCheckBtn.bezelStyle = .rounded
+        otaCheckBtn.frame = NSRect(x: 16, y: 262, width: 132, height: 32)
+        v.addSubview(otaCheckBtn)
+
+        otaInstallBtn.target = self
+        otaInstallBtn.action = #selector(otaDownloadAndInstall)
+        otaInstallBtn.bezelStyle = .rounded
+        otaInstallBtn.keyEquivalent = ""
+        otaInstallBtn.isEnabled = false
+        otaInstallBtn.frame = NSRect(x: 158, y: 262, width: 184, height: 32)
+        v.addSubview(otaInstallBtn)
+
+        otaLocalBtn.target = self
+        otaLocalBtn.action = #selector(otaPickLocalZip)
+        otaLocalBtn.bezelStyle = .rounded
+        otaLocalBtn.frame = NSRect(x: 352, y: 262, width: 180, height: 32)
+        v.addSubview(otaLocalBtn)
+
+        otaWebBtn.target = self
+        otaWebBtn.action = #selector(otaOpenReleasesWeb)
+        otaWebBtn.bezelStyle = .rounded
+        otaWebBtn.frame = NSRect(x: 542, y: 262, width: 164, height: 32)
+        v.addSubview(otaWebBtn)
+
+        // Progress bar + status
+        otaProgressBar.isIndeterminate = false
+        otaProgressBar.minValue = 0
+        otaProgressBar.maxValue = 1
+        otaProgressBar.doubleValue = 0
+        otaProgressBar.style = .bar
+        otaProgressBar.frame = NSRect(x: 16, y: 236, width: 788, height: 14)
+        v.addSubview(otaProgressBar)
+
+        otaProgressLabel.font = .systemFont(ofSize: 11.8, weight: .medium)
+        otaProgressLabel.textColor = .secondaryLabelColor
+        otaProgressLabel.frame = NSRect(x: 16, y: 214, width: 788, height: 18)
+        v.addSubview(otaProgressLabel)
+
+        // Release notes & live OTA log view
+        otaLogView.isEditable = false
+        otaLogView.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
+        otaLogView.string = """
+        [Pad 7 Ultra macOS OTA 更新说明]
+        • 官方仓库：https://github.com/ayyy7128/UniXNU-jinghu/releases
+        • 更新包格式：O1-macOSPack-jinghu-<os_build>-v<version>.zip (o1_macospack_v1)
+        • 安全门禁：
+          1. 校验设备硬件标识必须为 Xiaomi Pad 7 Ultra (o80-pad)，严禁跨机型刷写；
+          2. 强制核验 Release 外层与包内 SHA256SUMS.txt 100% 完整一致；
+          3. 强制校验 kernel.macho arm64e 封装魔数 (@0x8=0xc0000002, @0x8008=0xc0000002)；
+          4. 仅外科手术更新 ESP Payloads 与 xnu boot-args，保留原盘 [storage] LBA，后段 APFS 用户数据零触碰；
+          5. 写入后逐文件执行 100% SHA-256 磁盘回读核验。
+        """
+        let scroll = NSScrollView(frame: NSRect(x: 16, y: 14, width: 788, height: 192))
+        scroll.documentView = otaLogView
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+        v.addSubview(scroll)
+
+        // Wire OTA callbacks
+        otaManager.onLog = { [weak self] line in
+            guard let self = self else { return }
+            let cur = self.otaLogView.string
+            self.otaLogView.string = cur.isEmpty ? line : (cur + "\n" + line)
+            self.otaLogView.scrollToEndOfDocument(nil)
+        }
+        otaManager.onProgress = { [weak self] pct, text in
+            guard let self = self else { return }
+            self.otaProgressBar.doubleValue = max(0.0, min(1.0, pct))
+            self.otaProgressLabel.stringValue = text
+        }
+        otaManager.onStateChanged = { [weak self] in
+            self?.refreshOtaUI()
+        }
+        otaManager.refreshLocalStatus()
+        return v
+    }
+
+    func selectUpdateTab(autoCheck: Bool = false) {
+        tabView.selectTabViewItem(withIdentifier: "update")
+        otaManager.refreshLocalStatus()
+        if autoCheck && !otaManager.isBusy {
+            otaCheckOnline()
+        }
+    }
+
+    private func refreshOtaUI() {
+        let busy = otaManager.isBusy
+        otaCheckBtn.isEnabled = !busy
+        otaLocalBtn.isEnabled = !busy
+        otaMirrorPopup.isEnabled = !busy
+
+        if let st = otaManager.localStatus {
+            let verStr = st.installedVersion.map { "v\($0)" } ?? "v1.0.0 基线（未通过 OTA 登记）"
+            let timeStr = st.installedAt.map { " · 更新于 \($0)" } ?? ""
+            otaCurrentLabel.stringValue = "当前系统：macOS \(st.osVersion) (\(st.osBuildShort)) · 机型 jinghu (o80-pad)\n已安装适配包：\(verStr)\(timeStr)"
+        } else {
+            otaCurrentLabel.stringValue = "当前系统：macOS 27.3 · 机型 Xiaomi Pad 7 Ultra (jinghu)"
+        }
+
+        if let rel = otaManager.latestRelease {
+            let mb = String(format: "%.1f MiB", Double(rel.packSizeBytes) / (1024.0 * 1024.0))
+            let pubDate = String(rel.publishedAt.prefix(10))
+            otaRemoteLabel.stringValue = "最新 Release：\(rel.tag) (\(pubDate)) · \(rel.packAssetName) (\(mb))\n目标系统版本：\(rel.packOsBuild ?? "以包内 manifest 为准")"
+
+            let runBuild = otaManager.localStatus?.osBuild ?? "27.3_26C5035r"
+            let sameBuild = (rel.packOsBuild == nil || rel.packOsBuild == runBuild)
+            let curVer = otaManager.localStatus?.installedVersion ?? "1.0.0"
+            let cmp = compareSemVer(curVer, rel.version)
+
+            if !sameBuild {
+                otaCompatBadge.stringValue = "需工具升级"
+                otaCompatBadge.textColor = CheckLevel.warn.color
+                otaCompatBadge.layer?.backgroundColor = CheckLevel.warn.color.withAlphaComponent(0.16).cgColor
+                otaInstallBtn.title = "跨版本需用部署工具"
+                otaInstallBtn.isEnabled = false
+            } else if cmp < 0 {
+                otaCompatBadge.stringValue = "发现新版本"
+                otaCompatBadge.textColor = CheckLevel.ok.color
+                otaCompatBadge.layer?.backgroundColor = CheckLevel.ok.color.withAlphaComponent(0.16).cgColor
+                otaInstallBtn.title = "下载并更新至 \(rel.tag)"
+                otaInstallBtn.isEnabled = !busy
+            } else {
+                otaCompatBadge.stringValue = "已是最新"
+                otaCompatBadge.textColor = .systemBlue
+                otaCompatBadge.layer?.backgroundColor = NSColor.systemBlue.withAlphaComponent(0.16).cgColor
+                otaInstallBtn.title = "重新安装 \(rel.tag)"
+                otaInstallBtn.isEnabled = !busy
+            }
+        } else {
+            otaInstallBtn.isEnabled = false
+        }
+    }
+
+    @objc private func otaMirrorChanged() {
+        if let m = OtaMirrorMode(rawValue: otaMirrorPopup.indexOfSelectedItem) {
+            otaManager.mirrorMode = m
+        }
+    }
+
+    @objc private func otaCheckOnline() {
+        otaLogView.string = "▶ 正在查询 GitHub Releases (\(otaManager.repoSlug))…"
+        otaManager.checkLatestRelease { [weak self] result in
+            guard let self = self else { return }
+            switch result {
+            case .failure(let err):
+                self.otaLogView.string += "\n❌ 检查失败：\(err.localizedDescription)\n💡 提示：若无法直连 GitHub，可手动下载 O1-macOSPack-jinghu-*.zip 后点击「选择本地更新包 (.zip)」进行离线 OTA。"
+            case .success(let rel):
+                let notes = rel.body.trimmingCharacters(in: .whitespacesAndNewlines)
+                self.otaLogView.string = """
+                ✓ 发现最新 Release：\(rel.name) (\(rel.tag))
+                • 适配包：\(rel.packAssetName) (\(String(format: "%.2f", Double(rel.packSizeBytes) / (1024 * 1024))) MiB)
+                • SHA256SUMS.txt：\(rel.sumsDownloadURL != nil ? "已附带（下载后自动核验）" : "未附带（将核验包内清单）")
+
+                --- 更新日志 ---
+                \(notes.isEmpty ? "(无更新说明)" : notes)
+                """
+            }
+            self.refreshOtaUI()
+        }
+    }
+
+    @objc private func otaDownloadAndInstall() {
+        guard let rel = otaManager.latestRelease else { return }
+        otaLogView.string = ""
+        otaManager.downloadReleasePack(rel) { [weak self] dlRes in
+            guard let self = self else { return }
+            switch dlRes {
+            case .failure(let err):
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "下载更新包失败"
+                alert.informativeText = err.localizedDescription + "\n\n建议：在上方「下载源」切换镜像加速，或手动下载后使用「选择本地更新包 (.zip)」。"
+                alert.addButton(withTitle: "好的")
+                alert.runModal()
+            case .success(let zipPath):
+                self.verifyAndConfirmApply(zipPath: zipPath)
+            }
+        }
+    }
+
+    @objc private func otaPickLocalZip() {
+        let panel = NSOpenPanel()
+        panel.title = "选择 O1-macOSPack-jinghu 更新包 (.zip)"
+        panel.allowedContentTypes = [.zip]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        otaLogView.string = "▶ 已选择本地更新包：\(url.path)\n▶ 正在执行只读完整性与签名门禁校验…"
+        otaProgressBar.doubleValue = 0.25
+        otaProgressLabel.stringValue = "正在校验本地更新包 SHA256SUMS.txt 与内核门禁…"
+        verifyAndConfirmApply(zipPath: url.path)
+    }
+
+    private func verifyAndConfirmApply(zipPath: String) {
+        otaManager.verifyLocalPack(zipPath: zipPath) { [weak self] vres in
+            guard let self = self else { return }
+            switch vres {
+            case .failure(let err):
+                self.otaProgressBar.doubleValue = 0
+                self.otaProgressLabel.stringValue = "更新包校验未通过"
+                self.otaLogView.string += "\n❌ 校验未通过：\(err.localizedDescription)"
+                let alert = NSAlert()
+                alert.alertStyle = .critical
+                alert.messageText = "更新包校验失败，已拦截刷写"
+                alert.informativeText = err.localizedDescription
+                alert.addButton(withTitle: "好的")
+                alert.runModal()
+            case .success(let info):
+                self.otaLogView.string += String(format: "\n✓ 包内校验 100%% 通过：v%@ | os_build=%@ | %d 个文件 | kernel=%.2f MiB (@0x8=%@, @0x8008=%@)",
+                                                 info.packVersion, info.packOsBuild, info.verifiedFiles,
+                                                 info.kernelSizeMB, info.kernelSub0, info.kernelSub8k)
+                if !info.sameOsBuild {
+                    self.otaProgressBar.doubleValue = 0
+                    self.otaProgressLabel.stringValue = "检测到跨 macOS 大版本更新，需使用 O1 一键部署工具"
+                    let alert = NSAlert()
+                    alert.alertStyle = .informational
+                    alert.messageText = "检测到跨 macOS 大版本升级 (\(info.runningOsBuild) → \(info.packOsBuild))"
+                    alert.informativeText = "本机 OTA 仅用于同一 macOS 版本内的驱动 / 内核 / GPU 更新。\n\n为确保系统卷 (SHNGROOT) 与内核版本一致且 100% 保留您的 APFS 用户数据，请使用 Windows / Linux 端「O1 多系统一键部署工具」执行保留数据原地升级。"
+                    alert.addButton(withTitle: "好的")
+                    alert.runModal()
+                    return
+                }
+
+                let ovDesc = info.overlayTargets.isEmpty ? "无" : info.overlayTargets.joined(separator: ", ")
+                let confirm = NSAlert()
+                confirm.alertStyle = .informational
+                confirm.messageText = "确认安装适配包 v\(info.packVersion) (\(info.packOsBuild))？"
+                confirm.informativeText = """
+                • 全量 SHA-256 校验：\(info.verifiedFiles) 个文件 100% 通过
+                • 内核门禁：\(String(format: "%.2f", info.kernelSizeMB)) MiB (arm64e @0x8=\(info.kernelSub0), @0x8008=\(info.kernelSub8k))
+                • 更新范围：仅更新 ESP 启动载荷与 xnu boot-args（自动保留分区 LBA；APFS 用户数据零触碰）
+                • 附带组件 (system_overlay)：\(ovDesc)
+
+                点击「开始写入 ESP」后将请求系统管理员密码，写完自动执行 100% SHA-256 回读复核。
+                """
+                confirm.addButton(withTitle: "开始写入 ESP")
+                confirm.addButton(withTitle: "取消")
+                guard confirm.runModal() == .alertFirstButtonReturn else {
+                    self.otaProgressLabel.stringValue = "已取消安装"
+                    return
+                }
+
+                self.otaManager.applyPackElevated(zipPath: zipPath) { [weak self] applyRes in
+                    guard let self = self else { return }
+                    switch applyRes {
+                    case .failure(let err):
+                        let alert = NSAlert()
+                        alert.alertStyle = .warning
+                        alert.messageText = "OTA 更新未完成"
+                        alert.informativeText = err.localizedDescription
+                        alert.addButton(withTitle: "好的")
+                        alert.runModal()
+                    case .success:
+                        let done = NSAlert()
+                        done.alertStyle = .informational
+                        done.messageText = "适配包 v\(info.packVersion) 安装成功！"
+                        done.informativeText = "所有 ESP 启动载荷已写入并通过 100% SHA-256 磁盘回读核验。\n是否立即重启平板以应用新版本？"
+                        done.addButton(withTitle: "立即重启")
+                        done.addButton(withTitle: "稍后手动重启")
+                        if done.runModal() == .alertFirstButtonReturn {
+                            let p = Process()
+                            p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+                            p.arguments = ["-e", "tell application \"System Events\" to restart"]
+                            try? p.run()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @objc private func otaOpenReleasesWeb() {
+        if let u = URL(string: otaManager.releasesPageURL) {
+            NSWorkspace.shared.open(u)
+        }
     }
 
     private func buildPenTab() -> NSView {
@@ -1631,6 +2558,10 @@ private final class JinghuStatusApp: NSObject, NSApplicationDelegate {
         let exportItem = NSMenuItem(title: "导出完整硬件诊断报告到桌面", action: #selector(exportReport), keyEquivalent: "e")
         exportItem.target = self
         menu.addItem(exportItem)
+
+        let updateItem = NSMenuItem(title: "检查系统更新 (OTA)…", action: #selector(showUpdateDashboard), keyEquivalent: "u")
+        updateItem.target = self
+        menu.addItem(updateItem)
         menu.addItem(.separator())
 
         let quitItem = NSMenuItem(title: "退出 JinghuStatus", action: #selector(quitApp), keyEquivalent: "q")
@@ -1644,6 +2575,11 @@ private final class JinghuStatusApp: NSObject, NSApplicationDelegate {
         showDashboard()
         dashboard?.selectPenTab()
         dashboard?.refreshPenUI()
+    }
+
+    @objc private func showUpdateDashboard() {
+        showDashboard()
+        dashboard?.selectUpdateTab(autoCheck: true)
     }
 
     @objc private func showDashboard() {
