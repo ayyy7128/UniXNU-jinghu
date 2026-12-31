@@ -2408,6 +2408,13 @@ private:
 @end
 
 @implementation NMV2Buffer
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
+    if (!_impl) return MTLPurgeableStateNonVolatile;
+    const auto req = static_cast<NmPurgeableState>(static_cast<uint32_t>(state));
+    return static_cast<MTLPurgeableState>(static_cast<uint32_t>(_impl->set_purgeable_state(req)));
+}
+- (BOOL)isAliasable { return _impl ? (_impl->is_aliasable() ? YES : NO) : NO; }
+- (void)makeAliasable { if (_impl) _impl->make_aliasable(); }
 - (NSUInteger)length { return _impl ? static_cast<NSUInteger>(_impl->length()) : 0u; }
 - (NSUInteger)allocatedSize { return _impl ? static_cast<NSUInteger>(_impl->allocation().size_bytes) : 0u; }
 - (id)heap { return _heapObj; }
@@ -2461,6 +2468,13 @@ private:
 @end
 
 @implementation NMV2Texture
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
+    if (!_impl) return MTLPurgeableStateNonVolatile;
+    const auto req = static_cast<NmPurgeableState>(static_cast<uint32_t>(state));
+    return static_cast<MTLPurgeableState>(static_cast<uint32_t>(_impl->set_purgeable_state(req)));
+}
+- (BOOL)isAliasable { return _impl ? (_impl->is_aliasable() ? YES : NO) : NO; }
+- (void)makeAliasable { if (_impl) _impl->make_aliasable(); }
 - (void)dealloc {
     _impl.reset();
     if (_iosurface) {
@@ -2798,11 +2812,16 @@ private:
 @end
 
 @implementation NMV2Heap
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
+    if (!_impl) return MTLPurgeableStateNonVolatile;
+    const auto req = static_cast<NmPurgeableState>(static_cast<uint32_t>(state));
+    return static_cast<MTLPurgeableState>(static_cast<uint32_t>(_impl->set_purgeable_state(req)));
+}
 - (MTLHeapType)type { return _heapType; }
 - (NSUInteger)size { return _impl ? static_cast<NSUInteger>(_impl->size()) : 0u; }
 - (NSUInteger)usedSize { return _impl ? static_cast<NSUInteger>(_impl->used_size()) : 0u; }
-- (NSUInteger)currentAllocatedSize { return [self size]; }
-- (NSUInteger)allocatedSize { return [self size]; }
+- (NSUInteger)currentAllocatedSize { return _impl ? static_cast<NSUInteger>(_impl->current_allocated_size()) : 0u; }
+- (NSUInteger)allocatedSize { return [self currentAllocatedSize]; }
 - (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignment {
     return _impl ? static_cast<NSUInteger>(_impl->max_available_size(alignment)) : 0u;
 }
@@ -2817,6 +2836,7 @@ private:
     if (!b) return nil;
     NMV2Buffer *obj = [[NMV2Buffer alloc] init];
     obj.device = self.device;
+    obj->_heapOffset = static_cast<NSUInteger>(b->heap_sub_offset());
     obj->_impl = std::move(b);
     obj->_heapObj = self;
     return obj;
@@ -2841,6 +2861,7 @@ private:
     if (!t) return nil;
     NMV2Texture *obj = [[NMV2Texture alloc] init];
     obj.device = self.device;
+    obj->_heapOffset = static_cast<NSUInteger>(t->heap_sub_offset());
     obj->_impl = std::move(t);
     obj->_heapObj = self;
     obj->_usage = descriptor.usage;
@@ -2848,8 +2869,21 @@ private:
     return obj;
 }
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor offset:(NSUInteger)offset {
-    (void)offset;
-    return [self newTextureWithDescriptor:descriptor];
+    if (!_impl || !descriptor) return nil;
+    if (_heapType != MTLHeapTypePlacement) {
+        return [self newTextureWithDescriptor:descriptor];
+    }
+    std::string err;
+    auto t = _impl->new_texture_at_offset(mtlTexDescToNm(descriptor), static_cast<uint64_t>(offset), err);
+    if (!t) return nil;
+    NMV2Texture *obj = [[NMV2Texture alloc] init];
+    obj.device = self.device;
+    obj->_impl = std::move(t);
+    obj->_heapObj = self;
+    obj->_heapOffset = offset;
+    obj->_usage = descriptor.usage;
+    obj->_swizzleKey = nmv2SwizzleKeyFromDescriptor(descriptor);
+    return obj;
 }
 @end
 
@@ -6227,12 +6261,15 @@ static char sNmv2MemoryReleaseKey;
      * with the idle auto-reaper (10s for apps, 60s for WindowServer) + MEMORYPRESSURE. */
     if (isCompositor) {
         _dev->set_iosurface_idle_limits(256u, 512ULL << 20);
+        _dev->set_volatile_budget(128ULL << 20);
         _dev->set_scratch_cache_limit(1024ULL << 20);
     } else if (isHeavyApp) {
         _dev->set_iosurface_idle_limits(64u, 192ULL << 20);
+        _dev->set_volatile_budget(64ULL << 20);
         _dev->set_scratch_cache_limit(1024ULL << 20);
     } else {
         _dev->set_iosurface_idle_limits(32u, 64ULL << 20);
+        _dev->set_volatile_budget(48ULL << 20);
         _dev->set_scratch_cache_limit(256ULL << 20);
     }
 

@@ -38,7 +38,8 @@ use File::Path qw(make_path remove_tree);
 use File::Basename qw(dirname basename);
 use File::Copy qw(copy);
 use JSON::PP qw(decode_json);
-use POSIX qw(strftime);
+use MIME::Base64 qw(decode_base64);
+use POSIX qw(strftime setsid);
 
 $| = 1;
 binmode(STDOUT, ':utf8');
@@ -257,10 +258,24 @@ sub fat32_open_info {
         my ($off, $len) = @_;
         sysseek($fh, $off, SEEK_SET) == $off or die "seek($dev, $off) failed: $!\n";
         my $buf = '';
+        my $pos = $off;
         while (length($buf) < $len) {
-            my $n = sysread($fh, my $chunk, $len - length($buf));
+            my $rem = $len - length($buf);
+            my $want = ($rem > 65536) ? 65536 : $rem;
+            my $n;
+            for my $try (1..3) {
+                if ($try > 1) {
+                    sysseek($fh, $pos, SEEK_SET) == $pos or die "seek($dev, $pos) failed: $!\n";
+                }
+                $n = sysread($fh, my $chunk, $want);
+                if (defined($n) && $n > 0) {
+                    $buf .= $chunk;
+                    $pos += $n;
+                    last;
+                }
+                select(undef, undef, undef, 0.05) if $try < 3;
+            }
             die "read($dev, $off, $len) failed: $!\n" unless defined($n) && $n > 0;
-            $buf .= $chunk;
         }
         return $buf;
     };
@@ -315,10 +330,24 @@ sub fat32_read_at {
     my $fh = $fs->{fh};
     sysseek($fh, $off, SEEK_SET) == $off or die "seek($off) failed: $!\n";
     my $buf = '';
+    my $pos = $off;
     while (length($buf) < $len) {
-        my $n = sysread($fh, my $chunk, $len - length($buf));
+        my $rem = $len - length($buf);
+        my $want = ($rem > 65536) ? 65536 : $rem;
+        my $n;
+        for my $try (1..3) {
+            if ($try > 1) {
+                sysseek($fh, $pos, SEEK_SET) == $pos or die "seek($pos) failed: $!\n";
+            }
+            $n = sysread($fh, my $chunk, $want);
+            if (defined($n) && $n > 0) {
+                $buf .= $chunk;
+                $pos += $n;
+                last;
+            }
+            select(undef, undef, undef, 0.05) if $try < 3;
+        }
         die "read($off, $len) failed: $!\n" unless defined($n) && $n > 0;
-        $buf .= $chunk;
     }
     return $buf;
 }
@@ -332,7 +361,9 @@ sub fat32_write_at {
     my $written = 0;
     my $total = length($data);
     while ($written < $total) {
-        my $n = syswrite($fh, $data, $total - $written, $written);
+        my $rem = $total - $written;
+        my $want = ($rem > 65536) ? 65536 : $rem;
+        my $n = syswrite($fh, $data, $want, $written);
         die "write($off) failed: $!\n" unless defined($n) && $n > 0;
         $written += $n;
     }
@@ -484,17 +515,19 @@ sub discover_esp_device {
     return undef;
 }
 
-# Safe FAT32 file deletion: marks LFN + 8.3 entries 0xE5, frees FAT1+FAT2 chain,
-# invalidates FSInfo, syncs, and verifies removal + FAT1==FAT2 + boot files intact.
+# Safe FAT32 file deletion: optionally zero-wipes data clusters first (for sensitive one-time
+# user seed files), marks LFN + 8.3 entries 0xE5, frees FAT1+FAT2 chain, invalidates FSInfo,
+# syncs, and verifies removal + FAT1==FAT2 + boot files intact.
 sub fat32_delete_path {
-    my ($dev, $vpath) = @_;
+    my ($dev, $vpath, $wipe_data) = @_;
+    $wipe_data //= 0;
     my $bn = lc(basename($vpath));
     die "REFUSE to delete protected ESP file: $vpath\n" if $PROTECTED_ESP_BASENAMES{$bn};
     die "REFUSE to delete outside EFI/UniXNU/: $vpath\n"
         unless $vpath =~ m{^EFI/UniXNU/(?:Firmware|Payloads)/[^/]+$}i;
 
     if ($DRY_RUN) {
-        log_msg("[DRY-RUN] would delete ESP:$vpath");
+        log_msg("[DRY-RUN] would delete ESP:$vpath" . ($wipe_data ? " (with cluster zero-wipe)" : ""));
         return 1;
     }
 
@@ -505,6 +538,13 @@ sub fat32_delete_path {
         return 0;
     }
     my @chain = ($ent->{start_clus} >= 2) ? fat32_follow_chain($fs, $ent->{start_clus}) : ();
+
+    if ($wipe_data && @chain) {
+        my $zeros = "\x00" x $fs->{clus_bytes};
+        for my $c (@chain) {
+            fat32_write_at($fs, fat32_clus_off($fs, $c), $zeros);
+        }
+    }
 
     my %by_sec;
     for my $slot (@{$ent->{lfn_slots}}) {
@@ -721,6 +761,8 @@ sub apply_overlay_tar {
 }
 
 sub ensure_touchid_host_prereqs {
+    my ($owner_uid) = @_;
+    $owner_uid //= 501;
     return if $DRY_RUN;
     if (!-d '/var/db/jinghu-fp') {
         make_path('/var/db/jinghu-fp');
@@ -728,13 +770,249 @@ sub ensure_touchid_host_prereqs {
         chmod 0700, '/var/db/jinghu-fp';
     }
     if (!-f '/var/db/jinghu-fp/owner_uid') {
-        atomic_write_verified('/var/db/jinghu-fp/owner_uid', "501\n", 0600);
+        atomic_write_verified('/var/db/jinghu-fp/owner_uid', "$owner_uid\n", 0600);
     }
     if (!-f '/etc/pam.d/sudo_local') {
         atomic_write_verified('/etc/pam.d/sudo_local',
             "# sudo_local: Native Touch ID (com.apple.biometrickitd)\nauth       sufficient     pam_tid.so\n",
             0644);
     }
+}
+
+sub ensure_local_user_tool_symlink {
+    return if $DRY_RUN;
+    my $src = '/Library/PrivilegedHelperTools/macos-local-user.sh';
+    my $dst = '/usr/local/bin/macos-local-user.sh';
+    return unless -f $src;
+    make_path('/usr/local/bin') unless -d '/usr/local/bin';
+    if (!-e $dst && !-l $dst) {
+        symlink($src, $dst);
+    }
+}
+
+# Run a command detached from controlling tty (setsid) with secret fed strictly via stdin pipe.
+sub run_no_tty_stdin {
+    my ($stdin_bytes, @argv) = @_;
+    pipe(my $r_in, my $w_in) or die "pipe failed: $!\n";
+    my $pid = fork();
+    die "fork failed: $!\n" unless defined $pid;
+    if ($pid == 0) {
+        close($w_in);
+        POSIX::setsid();
+        open(STDIN, '<&', $r_in) or POSIX::_exit(126);
+        close($r_in);
+        open(STDOUT, '>', '/dev/null');
+        open(STDERR, '>', '/dev/null');
+        exec({ $argv[0] } @argv) or POSIX::_exit(127);
+    }
+    close($r_in);
+    binmode($w_in);
+    print $w_in $stdin_bytes;
+    close($w_in);
+    waitpid($pid, 0);
+    return ($? == 0) ? 1 : 0;
+}
+
+sub dscl_read_stdout {
+    my (@argv) = @_;
+    pipe(my $r_out, my $w_out) or return '';
+    my $pid = fork();
+    return '' unless defined $pid;
+    if ($pid == 0) {
+        close($r_out);
+        open(STDOUT, '>&', $w_out) or POSIX::_exit(126);
+        open(STDERR, '>', '/dev/null');
+        close($w_out);
+        exec({ '/usr/bin/dscl' } '/usr/bin/dscl', @argv) or POSIX::_exit(127);
+    }
+    close($w_out);
+    local $/;
+    my $out = <$r_out> // '';
+    close($r_out);
+    waitpid($pid, 0);
+    return ($? == 0) ? $out : '';
+}
+
+sub wait_for_opendirectoryd {
+    for my $i (1 .. 30) {
+        my $out = dscl_read_stdout('.', '-read', '/Users/root', 'UniqueID');
+        return 1 if $out =~ /\b0\b/;
+        sleep 1;
+    }
+    return 0;
+}
+
+sub write_setup_skip_plist {
+    my $plist = <<'PLIST';
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>SkipSetupItems</key>
+    <array>
+        <string>Accessibility</string>
+        <string>AdditionalPrivacySettings</string>
+        <string>Appearance</string>
+        <string>AppleID</string>
+        <string>AppStore</string>
+        <string>Biometric</string>
+        <string>Diagnostics</string>
+        <string>DisplayTone</string>
+        <string>EnableLockdownMode</string>
+        <string>FileVault</string>
+        <string>iCloudDiagnostics</string>
+        <string>iCloudStorage</string>
+        <string>Intelligence</string>
+        <string>Location</string>
+        <string>OSShowcase</string>
+        <string>Privacy</string>
+        <string>Restore</string>
+        <string>Safety</string>
+        <string>ScreenTime</string>
+        <string>Siri</string>
+        <string>SoftwareUpdate</string>
+        <string>TermsOfAddress</string>
+        <string>TextSize</string>
+        <string>TOS</string>
+        <string>TouchIDPrompt</string>
+        <string>UnlockWithWatch</string>
+        <string>Wallpaper</string>
+        <string>Welcome</string>
+    </array>
+</dict>
+</plist>
+PLIST
+    atomic_write_verified('/Library/Managed Preferences/com.apple.SetupAssistant.managed.plist', $plist, 0644);
+}
+
+# Create the user-chosen initial local macOS account via Apple-signed dscl with
+# ';DisabledTags;SecureToken' (UniXNU PR #429 / make-macos-data-seed.py contract)
+# so opendirectoryd stores a real SALTED-SHA512-PBKDF2 ShadowHash without hitting
+# SEP/AppleEffaceableStorage EILSEQ. Returns (ok, need_loginwindow_reload).
+sub apply_oobe_user_seed {
+    my ($raw_json) = @_;
+    my $cfg = eval { decode_json($raw_json) };
+    die "invalid oobe-user-seed.json JSON\n" unless ref($cfg) eq 'HASH';
+    die "unsupported oobe-user-seed schema\n" unless ($cfg->{schema} // '') eq 'o1_oobe_user_seed_v1';
+
+    my $user = $cfg->{username} // '';
+    die "invalid username '$user'\n" unless $user =~ /^[a-z][a-z0-9_-]{0,30}$/;
+    die "reserved username '$user'\n" if $user =~ /^(?:root|daemon|nobody|_mbsetupuser)$/;
+
+    my $real = $cfg->{realname} // $user;
+    $real = $user if $real eq '' || length($real) > 64 || $real =~ /[\x00-\x1f]/;
+
+    my $uid = defined($cfg->{uid}) ? int($cfg->{uid}) : 501;
+    die "invalid uid $uid\n" unless $uid >= 500 && $uid <= 9999;
+
+    my $admin = exists($cfg->{admin}) ? ($cfg->{admin} ? 1 : 0) : 1;
+    my $skip_oobe = exists($cfg->{skip_setup_assistant}) ? ($cfg->{skip_setup_assistant} ? 1 : 0) : 1;
+    my $lang = $cfg->{language} // '';
+    my $loc  = $cfg->{locale}   // '';
+    my $tz   = $cfg->{timezone} // '';
+
+    my $pass = '';
+    if (defined($cfg->{password_b64}) && $cfg->{password_b64} ne '') {
+        $pass = decode_base64($cfg->{password_b64});
+    } elsif (defined($cfg->{password}) && $cfg->{password} ne '') {
+        $pass = $cfg->{password};
+    }
+    die "empty or >127B password in oobe-user-seed.json\n"
+        unless length($pass) >= 1 && length($pass) <= 127 && $pass !~ /[\r\n\0]/;
+
+    if ($DRY_RUN) {
+        log_msg("[DRY-RUN] would provision local user '$user' (uid=$uid, admin=$admin, skip_oobe=$skip_oobe)");
+        return (1, 0);
+    }
+
+    die "opendirectoryd did not become ready within 30s\n" unless wait_for_opendirectoryd();
+
+    my $upath = "/Users/$user";
+    my $existing_uid = dscl_read_stdout('.', '-read', $upath, 'UniqueID');
+    if ($existing_uid =~ /UniqueID:\s*(\d+)/) {
+        log_msg("user '$user' already exists (uid=$1); preserving password and ensuring ;DisabledTags;SecureToken");
+        my $auth = dscl_read_stdout('.', '-read', $upath, 'AuthenticationAuthority');
+        if ($auth !~ /;SecureToken;/ && $auth !~ /;DisabledTags;(?:[^;\s]*;)?SecureToken(?:;|$|\s)/) {
+            system('/usr/bin/dscl', '.', '-append', $upath, 'AuthenticationAuthority', ';DisabledTags;SecureToken');
+        }
+        return (1, 0);
+    }
+
+    my $mark = ';DisabledTags;SecureToken';
+    my @steps = (
+        ['/usr/bin/dscl', '.', '-create', $upath],
+        ['/usr/bin/dscl', '.', '-create', $upath, 'Password', '*'],
+        ['/usr/bin/dscl', '.', '-create', $upath, 'AuthenticationAuthority', $mark],
+        ['/usr/bin/dscl', '.', '-create', $upath, 'UniqueID', "$uid"],
+        ['/usr/bin/dscl', '.', '-create', $upath, 'PrimaryGroupID', '20'],
+        ['/usr/bin/dscl', '.', '-create', $upath, 'RealName', $real],
+        ['/usr/bin/dscl', '.', '-create', $upath, 'UserShell', '/bin/zsh'],
+        ['/usr/bin/dscl', '.', '-create', $upath, 'NFSHomeDirectory', $upath],
+    );
+    for my $cmd (@steps) {
+        if (system(@$cmd) != 0) {
+            system('/usr/bin/dscl', '.', '-delete', $upath);
+            die "dscl step failed: " . join(' ', @$cmd) . "\n";
+        }
+    }
+
+    if (!run_no_tty_stdin("$pass\n", '/usr/bin/dscl', '.', '-passwd', $upath)) {
+        system('/usr/bin/dscl', '.', '-delete', $upath);
+        die "opendirectoryd refused dscl -passwd for $user\n";
+    }
+    if (!run_no_tty_stdin("$pass\n", '/usr/bin/dscl', '.', '-authonly', $user)) {
+        system('/usr/bin/dscl', '.', '-delete', $upath);
+        die "dscl -authonly verification failed for $user\n";
+    }
+    my $auth_after = dscl_read_stdout('.', '-read', $upath, 'AuthenticationAuthority');
+    if ($auth_after !~ /;ShadowHash;/) {
+        system('/usr/bin/dscl', '.', '-delete', $upath);
+        die "ShadowHash missing in AuthenticationAuthority after dscl -passwd for $user\n";
+    }
+    # Clear plaintext password from memory immediately after verification
+    $pass = "\x00" x length($pass);
+    $pass = '';
+
+    system('/usr/sbin/createhomedir', '-c', '-u', $user);
+    if (-d $upath) {
+        if (open(my $sfh, '>', "$upath/.skipbuddy")) {
+            close($sfh);
+            chown $uid, 20, "$upath/.skipbuddy";
+        }
+    }
+    if ($admin) {
+        system('/usr/sbin/dseditgroup', '-o', 'edit', '-a', $user, '-t', 'user', 'admin');
+    }
+    ensure_touchid_host_prereqs($uid);
+    atomic_write_verified('/var/db/jinghu-fp/owner_uid', "$uid\n", 0600);
+
+    if ($lang =~ /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/) {
+        system('/usr/bin/defaults', 'write', '/Library/Preferences/.GlobalPreferences', 'AppleLanguages', '-array', $lang, 'en');
+    }
+    if ($loc =~ /^[A-Za-z]{2,3}(?:_[A-Za-z0-9]{2,8})*$/) {
+        system('/usr/bin/defaults', 'write', '/Library/Preferences/.GlobalPreferences', 'AppleLocale', $loc);
+    }
+    if ($tz =~ m{^[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+){0,2}$}) {
+        my $zone_target = "/var/db/timezone/zoneinfo/$tz";
+        if (-f $zone_target) {
+            unlink('/etc/localtime.new');
+            if (symlink($zone_target, '/etc/localtime.new')) {
+                rename('/etc/localtime.new', '/etc/localtime');
+            }
+        }
+    }
+
+    my $need_reload = 0;
+    if ($skip_oobe) {
+        write_setup_skip_plist();
+        if (!-f '/private/var/db/.AppleSetupDone') {
+            atomic_write_verified('/private/var/db/.AppleSetupDone', '', 0644);
+            $need_reload = 1;
+        }
+    }
+    system('/usr/bin/dscacheutil', '-flushcache');
+    log_msg("provisioned local user '$user' (uid=$uid, admin=$admin, ShadowHash+authonly verified, skip_oobe=$skip_oobe)");
+    return (1, $need_reload);
 }
 
 # ========================================================================
@@ -768,12 +1046,14 @@ if ($TEST_ESP ne '') {
         'EFI/UniXNU/Firmware/sync_manifest.json',
         'EFI/UniXNU/Payloads/o1-system-overlay.tar',
         'EFI/UniXNU/Payloads/oobe-seed-manifest.json',
+        'EFI/UniXNU/Payloads/oobe-user-seed.json',
     ) {
         push @del, $vp if defined fat32_find_path($rfs, $vp);
     }
     close($rfs->{fh});
     for my $vp (@del) {
-        fat32_delete_path($TEST_ESP, $vp);
+        my $wipe = ($vp =~ /oobe-user-seed\.json$/i) ? 1 : 0;
+        fat32_delete_path($TEST_ESP, $vp, $wipe);
     }
     printf("ESP_CLEANUP_TEST_OK deleted=%d\n", scalar(@del));
     exit 0;
@@ -790,6 +1070,8 @@ if (!check_jinghu_identity()) {
     log_msg("Non-jinghu hardware detected; exiting cleanly.");
     exit 0;
 }
+
+ensure_local_user_tool_symlink();
 
 my $esp_dev = discover_esp_device();
 if (!$esp_dev) {
@@ -808,6 +1090,7 @@ my %staged;
 my @known_paths = (
     'EFI/UniXNU/Payloads/o1-system-overlay.tar',
     'EFI/UniXNU/Payloads/oobe-seed-manifest.json',
+    'EFI/UniXNU/Payloads/oobe-user-seed.json',
     'EFI/UniXNU/Firmware/gf_ta.ta',
     'EFI/UniXNU/Firmware/libgf_hal.so',
     'EFI/UniXNU/Firmware/gf_model_asp.bin',
@@ -855,7 +1138,9 @@ log_msg(sprintf("ESP %s found %d staging file(s): %s",
     $esp_dev, scalar(keys %staged), join(', ', sort keys %staged)));
 
 my @to_clean;
+my %wipe_on_clean;
 my %restart_svcs;
+my $need_loginwindow_reload = 0;
 
 # 1. O1 Deployer first-boot system_overlay tar
 if (exists $staged{'EFI/UniXNU/Payloads/o1-system-overlay.tar'}) {
@@ -869,6 +1154,19 @@ if (exists $staged{'EFI/UniXNU/Payloads/o1-system-overlay.tar'}) {
     }
 } elsif (exists $staged{'EFI/UniXNU/Payloads/oobe-seed-manifest.json'}) {
     push @to_clean, 'EFI/UniXNU/Payloads/oobe-seed-manifest.json';
+}
+
+# 1b. One-time O1 Deployer user-chosen initial account seed (dscl + ;DisabledTags;SecureToken)
+if (exists $staged{'EFI/UniXNU/Payloads/oobe-user-seed.json'}) {
+    my ($ok, $reload) = eval { apply_oobe_user_seed($staged{'EFI/UniXNU/Payloads/oobe-user-seed.json'}) };
+    if ($@ || !$ok) {
+        log_msg("ERROR applying oobe-user-seed.json: " . ($@ // 'unknown'));
+    } else {
+        $need_loginwindow_reload = 1 if $reload;
+    }
+    # ALWAYS zero-wipe and delete oobe-user-seed.json from ESP so credentials never persist on FAT32!
+    push @to_clean, 'EFI/UniXNU/Payloads/oobe-user-seed.json';
+    $wipe_on_clean{'EFI/UniXNU/Payloads/oobe-user-seed.json'} = 1;
 }
 
 # 2. Goodix Milan 3956 TA, direct DL models, and XRISP Camera ISP firmware
@@ -1027,7 +1325,7 @@ my %seen_clean;
 for my $vp (@to_clean) {
     next if $seen_clean{$vp}++;
     next if $PROTECTED_ESP_BASENAMES{lc(basename($vp))};
-    eval { fat32_delete_path($esp_dev, $vp) };
+    eval { fat32_delete_path($esp_dev, $vp, $wipe_on_clean{$vp} ? 1 : 0) };
     log_msg("ERROR cleaning ESP:$vp: $@") if $@;
 }
 
@@ -1036,6 +1334,11 @@ if (!$DRY_RUN) {
     for my $svc (sort keys %restart_svcs) {
         log_msg("kicking system/$svc to pick up newly imported assets");
         system('/bin/launchctl', 'kickstart', '-k', "system/$svc");
+    }
+    if ($need_loginwindow_reload) {
+        log_msg("transitioning first-boot loginwindow from Setup Assistant to Login Screen");
+        system('/usr/bin/killall', '-TERM', 'Language Chooser', 'Setup Assistant');
+        system('/usr/bin/killall', 'loginwindow');
     }
 }
 

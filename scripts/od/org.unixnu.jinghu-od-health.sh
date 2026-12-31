@@ -1,17 +1,25 @@
 #!/bin/sh
-# Self-healing watchdog for early-boot opendirectoryd SystemCache refresh wedges.
-# Fixes two distinct failure modes on macOS 27.3 (jinghu):
-#   1. UID 501 (unixnu) SystemCache refresh wedge -> 4.004s getpwuid(501) stalls.
-#   2. System user (e.g. _trustd) early-boot refresh wedge -> dasd's com.apple.bg.system.task
-#      serial queue blocks forever in getpwnam_r(), deadlocking cloudd -> accountsd -> akd ->
-#      AppleIDSettings (Apple ID sign-in spins indefinitely!).
-# Flushing SystemCache unblocks FUTURE lookups, while restarting any daemon already wedged
-# on an orphaned pre-flush opendirectoryd Request ID lets launchd respawn it cleanly.
+# Self-healing watchdog & first-boot ESP staging bootstrap for Xiaomi Pad 7 Ultra (jinghu) macOS 27.3:
+#   0. Runs org.unixnu.jinghu-esp-bootstrap.pl on boot to import any Android/WoA-staged
+#      firmware/TA/DL-models/ISP/overlay files from ESP and immediately clean them from ESP.
+#   1. Early-boot & post-respawn opendirectoryd SystemCache refresh wedges
+#      (UID 501 / _mbsetupuser (OOBE UID 248) / _trustd) that stall loginwindow
+#      Setup Assistant handoff or deadlock dasd/cloudd/accountsd/akd.
+#   2. Early-boot iconservicesagent ClearCacheOperation <-> tccd.system sandbox
+#      XPC deadlock (boot+~15s) that freezes Activity Monitor, Dock, and
+#      System Settings tabs (About, Wi-Fi, Network, Control Center, etc.).
+#   3. nehelper macOS 27.3 beta self-reentrancy deadlock (App Store / nsurlsessiond).
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 LOG=/var/log/jinghu-od-health.log
 
-# Background system daemons safe to SIGTERM when wedged on an orphaned OD request (launchd respawns)
+# Step 0: Run idempotent ESP staging importer & post-import ESP cleaner (2s after launch)
+if [ -x /Library/PrivilegedHelperTools/org.unixnu.jinghu-esp-bootstrap.pl ]; then
+    sleep 2
+    /usr/bin/perl /Library/PrivilegedHelperTools/org.unixnu.jinghu-esp-bootstrap.pl --log "$LOG" >/dev/null 2>&1 || true
+fi
+
 RESTART_WHITELIST="dasd cloudd accountsd secd akd bird apsd coreduetd duetexpertd nsurlsessiond"
+LAST_OD_PID=""
 
 is_whitelisted() {
     case " $RESTART_WHITELIST " in
@@ -20,10 +28,6 @@ is_whitelisted() {
     esac
 }
 
-# Find PIDs with an opendirectoryd request stuck >= 4.0s (4000000 us)
-# Actual `odutil show requests` table format on macOS 27.3:
-#   155 -- dasd -- total (1)
-#            1381       5    getpwnam 53035051                     SystemCache
 list_stuck_od_procs() {
     /usr/bin/odutil show requests 2>/dev/null | /usr/bin/awk '
         /^[0-9]+[[:space:]]+--[[:space:]]+[^[:space:]]+[[:space:]]+--/ {
@@ -39,7 +43,6 @@ list_stuck_od_procs() {
     ' | /usr/bin/sort -u
 }
 
-# Pre-warm a lookup in a bounded child process (2s timeout) so watchdog itself can never hang
 probe_lookup_ms() {
     expr="$1"
     /usr/bin/perl -MTime::HiRes=time -e '
@@ -49,7 +52,7 @@ probe_lookup_ms() {
         if ($pid == 0) { eval $ARGV[0]; exit 0; }
         my $deadline = $t + 2.0;
         while (time < $deadline) {
-            my $r = waitpid($pid, 1); # WNOHANG
+            my $r = waitpid($pid, 1);
             if ($r == $pid) {
                 printf "%.0f\n", (time - $t) * 1000;
                 exit 0;
@@ -62,12 +65,65 @@ probe_lookup_ms() {
     ' "$expr" 2>/dev/null || echo 0
 }
 
+check_and_heal_iconservices() {
+    reason="$1"
+    for pid in $(/usr/bin/pgrep -x iconservicesagent 2>/dev/null); do
+        case "$pid" in
+            ''|*[!0-9]*) continue ;;
+        esac
+        tmpf="/tmp/.jinghu_isa_${pid}.txt"
+        /usr/bin/sample "$pid" 1 50 -file "$tmpf" >/dev/null 2>&1 || true
+        if [ -f "$tmpf" ]; then
+            if /usr/bin/grep -q 'tccd_send_message' "$tmpf" && /usr/bin/grep -q 'ClearCacheOperation\|SLSIconAppearanceConfiguration' "$tmpf"; then
+                /bin/kill -9 "$pid" >/dev/null 2>&1 || true
+                printf '%s [%s] healed wedged iconservicesagent pid=%s (ClearCacheOperation/tccd_send_message deadlock)\n' \
+                    "$(date '+%Y-%m-%d %H:%M:%S')" "$reason" "$pid" >> "$LOG"
+            fi
+            /bin/rm -f "$tmpf"
+        fi
+    done
+}
+
+check_and_heal_nehelper() {
+    reason="$1"
+    for pid in $(/usr/bin/pgrep -x nehelper 2>/dev/null); do
+        case "$pid" in
+            ''|*[!0-9]*) continue ;;
+        esac
+        tmpf="/tmp/.jinghu_neh_${pid}.txt"
+        /usr/bin/sample "$pid" 1 100 -file "$tmpf" >/dev/null 2>&1 || true
+        if [ -f "$tmpf" ]; then
+            if /usr/bin/grep -q 'NEHelperCacheCopyAppUUIDMappingForUIDExtended' "$tmpf" && /usr/bin/grep -q 'bundleProxyForIdentifier\|NELaunchServices\|nehelper cache manager' "$tmpf"; then
+                /bin/kill -9 "$pid" >/dev/null 2>&1 || true
+                /usr/bin/killall -9 jetpackassetd >/dev/null 2>&1 || true
+                printf '%s [%s] healed wedged nehelper pid=%s (NEHelperCache/NELaunchServices deadlock)\n' \
+                    "$(date '+%Y-%m-%d %H:%M:%S')" "$reason" "$pid" >> "$LOG"
+            fi
+            /bin/rm -f "$tmpf"
+        fi
+    done
+}
+
 check_and_heal() {
     reason="$1"
+    cur_od_pid=$(/usr/bin/pgrep -x opendirectoryd 2>/dev/null | /usr/bin/head -n 1 || echo "")
+    od_respawned=0
+    if [ -n "$cur_od_pid" ] && [ -n "$LAST_OD_PID" ] && [ "$cur_od_pid" != "$LAST_OD_PID" ]; then
+        od_respawned=1
+    fi
+    if [ -n "$cur_od_pid" ]; then
+        LAST_OD_PID="$cur_od_pid"
+    fi
+
     ms501=$(probe_lookup_ms 'getpwuid(501)')
+    msmb=$(probe_lookup_ms 'getpwnam("_mbsetupuser")')
     mstr=$(probe_lookup_ms 'getpwnam("_trustd")')
     stale=0
-    lr=$(/usr/bin/odutil show cache 2>/dev/null | /usr/bin/awk '/"unixnu"/{f=1} f && /"Last Refresh"/{gsub(/[^0-9]/,"",$0); print; exit}' 2>/dev/null || echo 0)
+    u501=$(/usr/bin/id -un 501 2>/dev/null || echo "")
+    lr=0
+    if [ -n "$u501" ]; then
+        lr=$(/usr/bin/odutil show cache 2>/dev/null | /usr/bin/awk -v u="\"$u501\"" 'index($0, u){f=1} f && /"Last Refresh"/{gsub(/[^0-9]/,"",$0); print; exit}' 2>/dev/null || echo 0)
+    fi
     case "$lr" in
         ''|*[!0-9]*) lr=0 ;;
     esac
@@ -81,14 +137,13 @@ check_and_heal() {
         has_stuck=1
     fi
 
-    if [ "$ms501" -ge 250 ] || [ "$mstr" -ge 250 ] || [ "$stale" -eq 1 ] || [ "$has_stuck" -eq 1 ]; then
+    if [ "$od_respawned" -eq 1 ] || [ "$ms501" -ge 250 ] || [ "$msmb" -ge 250 ] || [ "$mstr" -ge 250 ] || [ "$stale" -eq 1 ] || [ "$has_stuck" -eq 1 ]; then
         /usr/bin/dscacheutil -flushcache >/dev/null 2>&1 || true
         sleep 1
         ms501_2=$(probe_lookup_ms 'getpwuid(501)')
+        msmb_2=$(probe_lookup_ms 'getpwnam("_mbsetupuser")')
         mstr_2=$(probe_lookup_ms 'getpwnam("_trustd")')
 
-        # Re-check stuck OD requests AFTER cache flush; kick any whitelisted daemon still wedged
-        # on an orphaned pre-flush Request ID so launchd respawns it onto the fresh cache.
         kicked=""
         still_stuck=$(list_stuck_od_procs)
         if [ -n "$still_stuck" ]; then
@@ -108,21 +163,44 @@ check_and_heal() {
             done
             IFS="$OLDIFS"
         fi
-        printf '[%s] %s: healed OD (u501=%sms->%sms _trustd=%sms->%sms lr=%ss stuck=%s kicked=[%s])\n' \
-            "$(date '+%F %T')" "$reason" "$ms501" "$ms501_2" "$mstr" "$mstr_2" "$lr" "$has_stuck" "$kicked" >> "$LOG"
+
+        printf '%s [%s] healed od (respawn=%s pid=%s): ms501=%s->%s msmb=%s->%s mstr=%s->%s lr=%s kicked=[%s]\n' \
+            "$(date '+%Y-%m-%d %H:%M:%S')" "$reason" "$od_respawned" "$cur_od_pid" \
+            "$ms501" "$ms501_2" "$msmb" "$msmb_2" "$mstr" "$mstr_2" "$lr" "$kicked" >> "$LOG"
     fi
+
+    check_and_heal_iconservices "$reason"
+    check_and_heal_nehelper "$reason"
 }
 
-# Early-boot checks catch both UID 501 and _trustd/dasd startup races immediately.
-sleep 6
-check_and_heal boot+6s
-sleep 8
-check_and_heal boot+14s
-sleep 12
-check_and_heal boot+26s
+WAS_OOBE=0
+if [ ! -f /private/var/db/.AppleSetupDone ]; then
+    WAS_OOBE=1
+    /usr/bin/dscacheutil -flushcache >/dev/null 2>&1 || true
+fi
 
-# Periodic low-overhead health check every 3 minutes (prevents 2-hour TTL refresh wedge).
-while :; do
-    sleep 180
-    check_and_heal periodic
+sleep 6
+check_and_heal "boot+6s"
+sleep 12
+check_and_heal "boot+18s"
+sleep 12
+check_and_heal "boot+30s"
+while true; do
+    if [ ! -f /private/var/db/.AppleSetupDone ]; then
+        WAS_OOBE=1
+        sleep 15
+        check_and_heal "oobe-watch"
+    elif [ "$WAS_OOBE" -eq 1 ]; then
+        WAS_OOBE=0
+        /usr/bin/dscacheutil -flushcache >/dev/null 2>&1 || true
+        sleep 5
+        check_and_heal "post-oobe+5s"
+        sleep 10
+        check_and_heal "post-oobe+15s"
+        sleep 15
+        check_and_heal "post-oobe+30s"
+    else
+        sleep 180
+        check_and_heal "periodic"
+    fi
 done
