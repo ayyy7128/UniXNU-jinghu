@@ -47,6 +47,7 @@ my @ALLOWED_OVERLAY_PREFIXES = (
     '/Library/Application Support/',
     '/Library/LaunchAgents/',
     '/Library/LaunchDaemons/',
+    '/Library/PrivilegedHelperTools/',
     '/usr/local/bin/',
 );
 
@@ -1098,14 +1099,16 @@ if ($cmd eq 'apply') {
             my $tmp_dst = "$dest.ota_new.$$";
             copy($src, $tmp_dst) or fail_json_or_die(0, "复制 $dest 失败: $!");
             my $mode = (stat($src))[2] & 07777;
-            if (index($dest, '/usr/local/bin/') == 0 || $dest =~ /\.(?:pl|sh)$/i) {
+            if (index($dest, '/usr/local/bin/') == 0 || index($dest, '/Library/PrivilegedHelperTools/') == 0 || $dest =~ /\.(?:pl|sh)$/i) {
                 $mode |= 0755;
             }
             chmod($mode, $tmp_dst);
             rename($tmp_dst, $dest) or fail_json_or_die(0, "原子替换 $dest 失败: $!");
-            if (index($dest, '/Library/LaunchDaemons/') == 0) {
+            if (index($dest, '/Library/LaunchDaemons/') == 0 || index($dest, '/Library/LaunchAgents/') == 0) {
                 chown 0, 0, $dest;
                 chmod 0644, $dest;
+            } elsif (index($dest, '/Library/PrivilegedHelperTools/') == 0) {
+                chown 0, 0, $dest;
             }
         }
         push @ov_applied, $dest;

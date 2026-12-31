@@ -107,7 +107,11 @@ check_and_heal() {
     ms501=$(probe_lookup_ms 'getpwuid(501)')
     mstr=$(probe_lookup_ms 'getpwnam("_trustd")')
     stale=0
-    lr=$(/usr/bin/odutil show cache 2>/dev/null | /usr/bin/awk '/"unixnu"/{f=1} f && /"Last Refresh"/{gsub(/[^0-9]/,"",$0); print; exit}' 2>/dev/null || echo 0)
+    u501=$(/usr/bin/id -un 501 2>/dev/null || echo "")
+    lr=0
+    if [ -n "$u501" ]; then
+        lr=$(/usr/bin/odutil show cache 2>/dev/null | /usr/bin/awk -v u="\"$u501\"" 'index($0, u){f=1} f && /"Last Refresh"/{gsub(/[^0-9]/,"",$0); print; exit}' 2>/dev/null || echo 0)
+    fi
     case "$lr" in
         ''|*[!0-9]*) lr=0 ;;
     esac
