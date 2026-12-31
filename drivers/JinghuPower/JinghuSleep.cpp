@@ -35,6 +35,7 @@ vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                            uint32_t *readback, uint64_t *router) __attribute__((weak_import));
 int jinghu_spmi_ch1_read8(uint16_t reg, uint8_t *outVal) __attribute__((weak_import));
+int jinghu_spmi_ch1_write8(uint16_t reg, uint8_t val) __attribute__((weak_import));
 void jinghu_backlight_set_lid_blank(uint32_t blank) __attribute__((weak_import));
 void sheng_wifi_awdl_sleep_quiesce(void) __attribute__((weak_import));
 void sheng_wifi_awdl_radio_power(int on) __attribute__((weak_import));
@@ -51,6 +52,9 @@ namespace {
 constexpr uint64_t kGpio0Pa        = 0xE000C000ULL;
 constexpr uint64_t kGicdPa         = 0xEBC00000ULL;
 constexpr uint64_t kSpmiPa         = 0xE0001000ULL;
+constexpr uint64_t kWdt0Pa         = 0xEC00C000ULL;
+constexpr uint32_t kWdt0CrrOff     = 0x0Cu;
+constexpr uint32_t kWdt0RestartKey = 0x76u;
 constexpr uint32_t kSpmiCh1Data0   = 0x01A0u;
 constexpr uint32_t kSpmiCh1Cmd     = 0x01B0u;
 constexpr uint32_t kSpiGpio0       = 32u + 0x97u;  /* 183: GPIO0 bank (Hall lid GPIO_010 + FP GPIO_005) */
@@ -67,7 +71,17 @@ constexpr uint32_t kGpioExtPortA   = 0x50u;
 constexpr uint32_t kGpioBothEdge   = 0x68u;
 constexpr uint32_t kLidBit         = (1u << 10); /* GPIO_010 active-low Hall lid */
 constexpr uint32_t kFpBit          = (1u << 5);  /* GPIO_005 FP touch IRQ */
-constexpr uint16_t kPmicPctrlSt3   = 0x0E04u;    /* bit 4 = 0 when power key pressed */
+constexpr uint16_t kPmicPctrlSt3      = 0x0E04u; /* bit 5 (0x20) = 0 when power key pressed */
+/* PMIC LVL1/LVL2 IRQ registers (verified against platform/O1/pmic/top_reg.h & xr-spmi-controller.c; all < 0x2000 NS) */
+constexpr uint16_t kPmicLvl2IntRaw0   = 0x1400u; /* W1C: bit0=PWKEY_P20MS(rel), bit1=PWKEY_N20MS(press 20ms), bit2=1s, bit3=6s */
+constexpr uint16_t kPmicLvl2IntMask0  = 0x1402u; /* bit=0 unmasked, bit=1 masked */
+constexpr uint16_t kPmicLvl2IntStat0  = 0x1403u; /* RAW & ~MASK */
+constexpr uint16_t kPmicLvl1IntMask0  = 0x1440u; /* bit0 = LVL2 group 0 (0x1400..0x1403) */
+constexpr uint16_t kPmicLvl1IntStat0  = 0x1441u;
+constexpr uint16_t kPmicLvl1IntMask1  = 0x1442u; /* LVL2 groups 8..15 */
+constexpr uint16_t kPmicLvl1IntStat1  = 0x1443u;
+constexpr uint8_t  kPmicPwkeyPressBit = 0x02u;   /* PCTRL_PWKEY_N20MS_INT_RAW */
+constexpr uint8_t  kPmicPwkeyAllBits  = 0x0Fu;   /* release + press + 1s + 6s */
 
 constexpr uint32_t kWakeSpis[2] = { kSpiGpio0, kSpiSpmi };
 
@@ -82,15 +96,19 @@ enum JinghuWakeSrc : uint32_t {
 static volatile uint8_t *gGpio0Va  = nullptr;
 static volatile uint8_t *gGicdVa   = nullptr;
 static volatile uint8_t *gSpmiVa   = nullptr;
+static volatile uint8_t *gWdt0Va   = nullptr;
 static volatile uint8_t *gRamoopsVa = nullptr;
 static uint32_t gSpiAttachRd       = 0u;
+static uint32_t gSpmiAttachRd      = 0u;
 static uint32_t gGpio0IrqCnt       = 0u;
+static uint32_t gSpmiIrqCnt        = 0u;
 static bool gRegistered            = false;
 static bool gStarted              = false;
 static uint32_t gSavedIntEn       = 0u;
 static uint32_t gSavedIntMask     = 0u;
 static uint32_t gSavedIntType     = 0u;
 static uint32_t gSavedBothEdge    = 0u;
+static uint8_t  gSavedPmicLvl2M0  = 0xFFu;
 static uint32_t gLidClosedAtSleep = 0u;
 static volatile uint32_t gWakeSrc = WakeNone;
 static volatile uint32_t gWillSleepCnt = 0u;
@@ -100,8 +118,10 @@ static volatile uint32_t gLidWakeCnt   = 0u;
 static volatile uint32_t gFpWakeCnt    = 0u;
 static volatile uint32_t gTimerWakeCnt = 0u;
 static volatile uint32_t gArmedGicd    = 0u;
+static volatile uint32_t gArmedSpmi    = 0u;
 static volatile uint32_t gTestWakeAfterS = 0u;
 static volatile uint32_t gSleepTickCount = 0u;
+static volatile uint32_t gSleepWdtKicks  = 0u;
 
 static inline uint32_t rd32(volatile uint8_t *base, uint32_t off)
 {
@@ -117,6 +137,14 @@ static inline void wr32(volatile uint8_t *base, uint32_t off, uint32_t val)
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
+/* Strictly lock-free DW_APB_WDT0 (0xEC00C000, 256 s SoC reset timer) feeder for WFI sleep context. */
+static inline void kickWdt0LockFree()
+{
+    if (!gWdt0Va) return;
+    wr32(gWdt0Va, kWdt0CrrOff, kWdt0RestartKey);
+    gSleepWdtKicks = gSleepWdtKicks + 1u;
+}
+
 static uint64_t ticksToMs(uint64_t ticks)
 {
     uint64_t hz = 24000000ULL;
@@ -124,12 +152,15 @@ static uint64_t ticksToMs(uint64_t ticks)
     return hz ? (ticks / (hz / 1000ULL)) : 0ULL;
 }
 
-/* Strictly lock-free SPMI Ch1 read for sleep context (all other CPUs OFF, DAIF masked).
- * NEVER call IOLockLock / jinghu_spmi_ch1_read8 while interrupts are disabled! */
-static bool isPowerKeyPressedLockFree()
+/* Strictly lock-free SPMI Ch1 1-byte read/write for sleep context (all other CPUs OFF, DAIF masked).
+ * Strictly enforces NS fence (reg < 0x2000). NEVER call jinghu_spmi_ch1_* while interrupts are disabled! */
+static bool spmiXfer8LockFree(uint16_t reg, uint8_t *val, bool write)
 {
-    if (!gSpmiVa) return false;
-    const uint32_t cmd = 0x80000000u | (15u << 24) | (static_cast<uint32_t>(kPmicPctrlSt3) << 8) | 0x38u;
+    if (!gSpmiVa || !val || reg >= 0x2000u) return false;
+    if (write) {
+        wr32(gSpmiVa, kSpmiCh1Data0, static_cast<uint32_t>(*val));
+    }
+    const uint32_t cmd = 0x80000000u | (15u << 24) | (static_cast<uint32_t>(reg) << 8) | (write ? 0x30u : 0x38u);
     wr32(gSpmiVa, kSpmiCh1Cmd, cmd);
     for (unsigned i = 0u; i < 2000u; ++i) {
         uint32_t st = rd32(gSpmiVa, kSpmiCh1Cmd) & ((1u << 29) | (1u << 30));
@@ -141,14 +172,74 @@ static bool isPowerKeyPressedLockFree()
             uint32_t st2 = rd32(gSpmiVa, kSpmiCh1Cmd) & ((1u << 29) | (1u << 30));
             if (st2 == (1u << 30)) return false;
             if (st2 != 0u) continue;
-            uint8_t raw = static_cast<uint8_t>(rd32(gSpmiVa, kSpmiCh1Data0) & 0xFFu);
-            /* Verified against O1PmicKeyDxe / JinghuButtons.cpp: bit 5 (0x20) = Power Key (active-low) */
-            return (raw & 0x20u) == 0u;
+            if (!write) {
+                *val = static_cast<uint8_t>(rd32(gSpmiVa, kSpmiCh1Data0) & 0xFFu);
+            }
+            return true;
         }
         if (st == (1u << 30)) (void)rd32(gSpmiVa, kSpmiCh1Cmd);
         return false;
     }
     return false;
+}
+
+static bool isPowerKeyPressedLockFree()
+{
+    uint8_t raw = 0xFFu;
+    if (!spmiXfer8LockFree(kPmicPctrlSt3, &raw, false)) return false;
+    /* Verified against O1PmicKeyDxe / JinghuButtons.cpp: bit 5 (0x20) = Power Key (active-low) */
+    return (raw & 0x20u) == 0u;
+}
+
+static bool isPowerKeyLatchedLockFree()
+{
+    uint8_t raw0 = 0u;
+    if (spmiXfer8LockFree(kPmicLvl2IntRaw0, &raw0, false) && (raw0 & kPmicPwkeyPressBit) != 0u) {
+        return true;
+    }
+    return isPowerKeyPressedLockFree();
+}
+
+static void armPmicPowerKeyWakeLockFree()
+{
+    if (!gSpmiVa) return;
+    uint8_t curMask = 0xFFu;
+    if (spmiXfer8LockFree(kPmicLvl2IntMask0, &curMask, false)) {
+        gSavedPmicLvl2M0 = curMask;
+    }
+    /* Mask all PMIC IRQs first, clear any stale latched powerkey flags (W1C + dummy read per xr-spmi-controller.c),
+     * then unmask ONLY LVL2[0] bit 1 (PCTRL_PWKEY_N20MS = 20 ms debounced press) and LVL1[0] bit 0. */
+    uint8_t allMask = 0xFFu;
+    uint8_t clrBits = kPmicPwkeyAllBits;
+    uint8_t dummy   = 0u;
+    uint8_t lvl2M0  = static_cast<uint8_t>(~kPmicPwkeyPressBit); /* 0xFD: only bit 1 unmasked */
+    uint8_t lvl1M0  = 0xFEu;                                     /* only bit 0 (group 0) unmasked */
+    (void)spmiXfer8LockFree(kPmicLvl1IntMask0, &allMask, true);
+    (void)spmiXfer8LockFree(kPmicLvl1IntMask1, &allMask, true);
+    (void)spmiXfer8LockFree(kPmicLvl2IntRaw0, &clrBits, true);
+    (void)spmiXfer8LockFree(kPmicLvl2IntRaw0, &dummy, false);
+    (void)spmiXfer8LockFree(kPmicLvl2IntMask0, &lvl2M0, true);
+    (void)spmiXfer8LockFree(kPmicLvl1IntMask0, &lvl1M0, true);
+}
+
+static void disarmPmicPowerKeyWakeLockFree()
+{
+    if (!gSpmiVa) return;
+    uint8_t allMask = 0xFFu;
+    uint8_t clrBits = kPmicPwkeyAllBits;
+    uint8_t dummy   = 0u;
+    uint8_t restM0  = gSavedPmicLvl2M0;
+    (void)spmiXfer8LockFree(kPmicLvl1IntMask0, &allMask, true);
+    (void)spmiXfer8LockFree(kPmicLvl1IntMask1, &allMask, true);
+    (void)spmiXfer8LockFree(kPmicLvl2IntMask0, &restM0, true);
+    (void)spmiXfer8LockFree(kPmicLvl2IntRaw0, &clrBits, true);
+    (void)spmiXfer8LockFree(kPmicLvl2IntRaw0, &dummy, false);
+}
+
+static void spmiWakeIsr(void *)
+{
+    gSpmiIrqCnt = gSpmiIrqCnt + 1u;
+    /* PMIC LVL1 masks stay 0xFF while awake; keep ISR strictly lock-free (no SPMI MMIO race with gSpmiLock). */
 }
 
 static bool isLidOpenNow()
@@ -204,8 +295,11 @@ static void boardPrepare()
 {
     gWakeSrc = WakeNone;
     gSleepTickCount = 0u;
+    kickWdt0LockFree();
     armGpio0WakeIrqs();
-    kprintf("[JINGHU_SLEEP] boardPrepare lid_closed=%u wake_after=%u\n", gLidClosedAtSleep, gTestWakeAfterS);
+    armPmicPowerKeyWakeLockFree();
+    kprintf("[JINGHU_SLEEP] boardPrepare lid_closed=%u wake_after=%u wdt0=%u spmi_armed=%u\n",
+            gLidClosedAtSleep, gTestWakeAfterS, gWdt0Va ? 1u : 0u, gArmedSpmi);
 }
 
 static int boardShouldWake(uint32_t intid)
@@ -234,7 +328,15 @@ static int boardShouldWake(uint32_t intid)
         }
     }
     if (intid == kSpiSpmi) {
-        if (isPowerKeyPressedLockFree()) {
+        uint8_t raw0 = 0u, stat0 = 0u;
+        (void)spmiXfer8LockFree(kPmicLvl2IntRaw0, &raw0, false);
+        (void)spmiXfer8LockFree(kPmicLvl2IntStat0, &stat0, false);
+        const bool hit = ((raw0 & kPmicPwkeyPressBit) != 0u) ||
+                         ((stat0 & kPmicPwkeyPressBit) != 0u) ||
+                         isPowerKeyPressedLockFree();
+        /* Immediately mask LVL1 + clear W1C raw so level-triggered SPI 548 de-asserts cleanly */
+        disarmPmicPowerKeyWakeLockFree();
+        if (hit) {
             gWakeSrc = WakePower;
             gPowerWakeCnt = gPowerWakeCnt + 1u;
             return 1;
@@ -246,11 +348,18 @@ static int boardShouldWake(uint32_t intid)
 
 static void boardRestore()
 {
-    kprintf("[JINGHU_SLEEP] boardRestore wake_src=%u ticks=%u\n", gWakeSrc, gSleepTickCount);
-    if (gGicdVa && (gWakeSrc == WakePower || gWakeSrc == WakeTimer)) {
-        const uint32_t w = kSpiGpio0 / 32u;
-        const uint32_t bit = 1u << (kSpiGpio0 % 32u);
-        wr32(gGicdVa, 0x280u + 4u * w, bit); /* GICD_ICPENDR: clear software-pended wake SPI */
+    kickWdt0LockFree();
+    disarmPmicPowerKeyWakeLockFree();
+    kprintf("[JINGHU_SLEEP] boardRestore wake_src=%u ticks=%u wdt_kicks=%u\n",
+            gWakeSrc, gSleepTickCount, gSleepWdtKicks);
+    if (gGicdVa) {
+        const uint32_t w0 = kSpiGpio0 / 32u;
+        wr32(gGicdVa, 0x280u + 4u * w0, 1u << (kSpiGpio0 % 32u));
+        const uint32_t w1 = kSpiSpmi / 32u;
+        wr32(gGicdVa, 0x280u + 4u * w1, 1u << (kSpiSpmi % 32u));
+    }
+    if (gWakeSrc == WakeTimer) {
+        gTestWakeAfterS = 0u;
     }
     restoreGpio0Irqs();
 }
@@ -258,8 +367,13 @@ static void boardRestore()
 static void boardTick()
 {
     gSleepTickCount = gSleepTickCount + 1u;
-    /* Poll power button every 1s during WFI sleep (strictly lock-free MMIO) */
-    if (isPowerKeyPressedLockFree() && gGicdVa) {
+    /* Feed XRING O1 256 s DW_APB_WDT0 every 15 s while kernel threads are frozen in WFI sleep */
+    if ((gSleepTickCount % 15u) == 0u) {
+        kickWdt0LockFree();
+    }
+    /* Fallback check every 1 s: catches BOTH live press (0x0E04) AND hardware-latched 20 ms tap (0x1400 bit 1) */
+    if (isPowerKeyLatchedLockFree() && gGicdVa) {
+        disarmPmicPowerKeyWakeLockFree();
         gWakeSrc = WakePower;
         gPowerWakeCnt = gPowerWakeCnt + 1u;
         const uint32_t w = kSpiGpio0 / 32u;
@@ -306,6 +420,7 @@ static IOReturn sleepWakeCb(void *, void *, natural_t message, IOService *, void
     switch (message) {
     case kIOMessageSystemWillSleep:
         __atomic_store_n(&sheng_system_sleeping, 1u, __ATOMIC_RELEASE);
+        kickWdt0LockFree();
         gWillSleepCnt = gWillSleepCnt + 1u;
         gLidClosedAtSleep = (gGpio0Va && !isLidOpenNow()) ? 1u : 0u;
         if (&sheng_wifi_awdl_sleep_quiesce != nullptr) sheng_wifi_awdl_sleep_quiesce();
@@ -397,6 +512,8 @@ static void sleepInitThread(void *, wait_result_t)
     if (dva) gGicdVa = reinterpret_cast<volatile uint8_t *>(dva);
     vm_offset_t sva = ml_io_map(static_cast<vm_offset_t>(kSpmiPa), 0x1000u);
     if (sva) gSpmiVa = reinterpret_cast<volatile uint8_t *>(sva);
+    vm_offset_t wva = ml_io_map(static_cast<vm_offset_t>(kWdt0Pa), 0x1000u);
+    if (wva) gWdt0Va = reinterpret_cast<volatile uint8_t *>(wva);
 
     /* Pre-mask any already-pending GPIO0 bits before attaching SPI 183 so boot is 100% storm-free,
      * then attach GPIO0 SPI (183) via ArmCpu (IGROUPR=1 NS, IPRIORITYR, IROUTER=boot, ISENABLER=1)
@@ -417,6 +534,24 @@ static void sleepInitThread(void *, wait_result_t)
                 break;
             }
             IOSleep(100);
+        }
+        /* Storm-proof SPMI PMIC SPI 548 attach for instant 20 ms short-tap Power-Key wake:
+         * mask ALL PMIC LVL1 IRQs (0x1440/0x1442 = 0xFF) & clear 0x1400 via locked SPMI Ch1 helper,
+         * verify LVL1 status (0x1441/0x1443) == 0x00 before attaching SPI 548 so it stays silent while awake. */
+        if (&jinghu_spmi_ch1_write8 != nullptr && &jinghu_spmi_ch1_read8 != nullptr) {
+            (void)jinghu_spmi_ch1_write8(kPmicLvl1IntMask0, 0xFFu);
+            (void)jinghu_spmi_ch1_write8(kPmicLvl1IntMask1, 0xFFu);
+            (void)jinghu_spmi_ch1_write8(kPmicLvl2IntRaw0, kPmicPwkeyAllBits);
+            uint8_t s0 = 0xFFu, s1 = 0xFFu;
+            if (jinghu_spmi_ch1_read8(kPmicLvl1IntStat0, &s0) == 0 &&
+                jinghu_spmi_ch1_read8(kPmicLvl1IntStat1, &s1) == 0 &&
+                s0 == 0u && s1 == 0u) {
+                uint64_t srtr = 0ULL;
+                IOReturn ssrc = armcpu_spi_attach(kSpiSpmi, false, spmiWakeIsr, nullptr, &gSpmiAttachRd, &srtr);
+                if (ssrc == kIOReturnSuccess || ssrc == kIOReturnExclusiveAccess) {
+                    gArmedSpmi = 1u;
+                }
+            }
         }
     }
 
@@ -440,9 +575,9 @@ static void sleepInitThread(void *, wait_result_t)
         if (!notifier) IOSleep(250);
     }
 
-    printf("[JINGHU_SLEEP] ready reg=%u rc=%d notifier=%u gpio0=%u gicd=%u wake_spis=(%u,%u)\n",
+    printf("[JINGHU_SLEEP] ready reg=%u rc=%d notifier=%u gpio0=%u gicd=%u wdt0=%u spmi_irq=%u wake_spis=(%u,%u)\n",
            gRegistered ? 1u : 0u, rc, notifier ? 1u : 0u,
-           gGpio0Va ? 1u : 0u, gGicdVa ? 1u : 0u, kSpiGpio0, kSpiSpmi);
+           gGpio0Va ? 1u : 0u, gGicdVa ? 1u : 0u, gWdt0Va ? 1u : 0u, gArmedSpmi, kSpiGpio0, kSpiSpmi);
     thread_terminate(current_thread());
 }
 
@@ -465,11 +600,13 @@ extern "C" size_t jinghu_sleep_format_status(char *out, size_t cap)
     }
     int n = snprintf(out, cap,
              "reg=%u will=%u woke=%u entries=%u phase=%u asleep_ms=%llu by=%s intid=%u reason=%u "
-             "cpu_off_fail=%u unarmed=%u ticks=%u wake_after=%u wakes(pwr=%u,lid=%u,fp=%u,tmr=%u)",
+             "cpu_off_fail=%u unarmed=%u ticks=%u wake_after=%u wdt_kicks=%u spmi_irq=%u/%u wakes(pwr=%u,lid=%u,fp=%u,tmr=%u)",
              gRegistered ? 1u : 0u, gWillSleepCnt, gHasWokenCnt,
              entries, phase, static_cast<unsigned long long>(asleepMs),
              wakeSrcName(gWakeSrc, reason), intid, reason,
-             cpuFail, unarmed, ticks, gTestWakeAfterS, gPowerWakeCnt, gLidWakeCnt, gFpWakeCnt, gTimerWakeCnt);
+             cpuFail, unarmed, ticks, gTestWakeAfterS, gSleepWdtKicks,
+             gArmedSpmi, gSpmiIrqCnt,
+             gPowerWakeCnt, gLidWakeCnt, gFpWakeCnt, gTimerWakeCnt);
     if (n <= 0) return 0u;
     return (static_cast<size_t>(n) >= cap) ? (cap - 1u) : static_cast<size_t>(n);
 }
