@@ -1,0 +1,148 @@
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+index 4b42199..de26578 100644
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -565,6 +565,9 @@ static uint32_t         gDarkWakeFlags = kDarkWakeFlagPromotionEarly;
+ 
+ static uint32_t         gNoIdleFlag = 0;
+ static uint32_t         gSleepDisabledFlag = 0;
++#if defined(__arm64__)
++extern "C" void (*arm64_platform_sleep_hook)(boolean_t boot_cpu);
++#endif
+ static uint32_t         gSwdPanic = 1;
+ static uint32_t         gSwdSleepTimeout = 0;
+ static uint32_t         gSwdWakeTimeout = 0;
+@@ -8506,6 +8509,15 @@ IOPMrootDomain::dispatchPowerEvent(
+ 					gSleepDisabledFlag = 0;
+ 				}
+ 			}
++#if defined(__arm64__)
++			if (gSleepDisabledFlag && arm64_platform_sleep_hook != NULL) {
++				uint32_t platformSleep = 0;
++				if (PE_parse_boot_argn("platform-sleep", &platformSleep, sizeof(platformSleep)) && platformSleep == 1) {
++					gSleepDisabledFlag = 0;
++					IOLog("PMRD: sleep enabled by platform-sleep\n");
++				}
++			}
++#endif
+ 
+ 			if (lowBatteryCondition || thermalEmergencyState) {
+ 				if (lowBatteryCondition) {
+@@ -10872,10 +10884,15 @@ notifySystemShutdown( IOService * root, uint32_t messageType )
+ 				continue;
+ 			}
+ 
++#if defined(HAS_APPLE_PAC) && \
++	__has_feature(ptrauth_member_function_pointer_type_discrimination)
++			(void)baseFunc;
++#else
+ 			if (baseFunc ==
+ 			    OSMemberFunctionCast(void *, node, &IOService::systemWillShutdown)) {
+ 				continue;
+ 			}
++#endif
+ 
+ 			depth = node->getDepth( gIOPowerPlane );
+ 			if (depth <= rootDepth) {
+diff --git a/osfmk/arm/cpu_common.c b/osfmk/arm/cpu_common.c
+index eadffaf..4abc77f 100644
+--- a/osfmk/arm/cpu_common.c
++++ b/osfmk/arm/cpu_common.c
+@@ -913,6 +913,23 @@ ml_wait_for_cpu_signal_to_enable(void)
+ 	assert(ml_get_interrupts_enabled());
+ 	cpu_data_t *cpu_data_ptr = getCpuDatap();
+ 
++#if defined(__arm64__)
++	{
++		extern void (*arm64_platform_sleep_hook)(boolean_t boot_cpu);
++		if (arm64_platform_sleep_hook != NULL) {
++			uint64_t deadline;
++			nanoseconds_to_absolutetime(100 * NSEC_PER_MSEC, &deadline);
++			deadline += mach_absolute_time();
++			while (os_atomic_load(&cpu_data_ptr->cpu_signal, acquire) == SIGPdisabled) {
++				if (mach_absolute_time() > deadline) {
++					os_atomic_andnot(&cpu_data_ptr->cpu_signal, SIGPdisabled, acq_rel);
++					break;
++				}
++			}
++			return;
++		}
++	}
++#endif
+ 	hw_wait_while_equals32(__DEVOLATILE(uint32_t*, &cpu_data_ptr->cpu_signal), SIGPdisabled);
+ }
+ 
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index 53f9ce5..d555a2e 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -99,6 +99,20 @@ extern void __attribute__((noreturn)) arm64_prepare_for_sleep(boolean_t deep_sle
+ #else
+ extern void __attribute__((noreturn)) arm64_prepare_for_sleep(boolean_t deep_sleep);
+ #endif
++extern void (*arm64_platform_sleep_hook)(boolean_t boot_cpu);
++static void
++sheng_clean_poc(const void *start, size_t length)
++{
++	uint64_t ctr;
++	__asm__ volatile ("mrs %0, ctr_el0" : "=r" (ctr));
++	uintptr_t line = (uintptr_t)4 << ((ctr >> 16) & 15);
++	uintptr_t addr = (uintptr_t)start & ~(line - 1);
++	uintptr_t end = (uintptr_t)start + length;
++	for (; addr < end; addr += line) {
++		__asm__ volatile ("dc cvac, %0" :: "r" (addr) : "memory");
++	}
++	__builtin_arm_dsb(DSB_SY);
++}
+ extern void arm64_force_wfi_clock_gate(void);
+ #if defined(APPLETYPHOON)
+ // <rdar://problem/15827409>
+@@ -1063,7 +1077,9 @@ ml_arm_sleep(void)
+ 		// do not go through SecureROM/iBoot on the warm boot path. The
+ 		// reconfig engine script brings the CPU out of reset at the kernel's
+ 		// reset vector which points to the warm boot initialization code.
+-		if (sleepTokenBuffer != (vm_offset_t) NULL) {
++		if (arm64_platform_sleep_hook != NULL) {
++			/* Platform sleep hook handles wake; no iBoot sleep token buffer */
++		} else if (sleepTokenBuffer != (vm_offset_t) NULL) {
+ 			platform_cache_shutdown();
+ 			bcopy((const void *)suspend_signature, (void *)sleepTokenBuffer, sizeof(SleepToken));
+ 		} else {
+@@ -1109,6 +1125,14 @@ ml_arm_sleep(void)
+ #if CONFIG_CPU_COUNTERS
+ 		mt_sleep();
+ #endif /* CONFIG_CPU_COUNTERS */
++		if (arm64_platform_sleep_hook != NULL) {
++			sheng_clean_poc(cpu_data_ptr, sizeof(cpu_data_t));
++			sheng_clean_poc(CpuDataEntries, sizeof(CpuDataEntries));
++			sheng_clean_poc(&cpu_ttep, sizeof(cpu_ttep));
++			sheng_clean_poc(&wake_abstime, sizeof(wake_abstime));
++			arm64_platform_sleep_hook(TRUE);
++			arm_init_cpu(cpu_data_ptr, 0);
++		}
+ 		/* ARM64-specific preparation */
+ #if APPLEVIRTUALPLATFORM
+ 		extern bool test_sleep_in_vm;
+@@ -1151,6 +1175,9 @@ ml_arm_sleep(void)
+ 			*(volatile uint32_t *)(cpu_data_ptr->coresight_base[CORESIGHT_ED] + ARM_DEBUG_OFFSET_DBGPRCR) = 0;
+ 		}
+ 
++		if (arm64_platform_sleep_hook != NULL) {
++			arm64_platform_sleep_hook(FALSE);
++		}
+ 		/* ARM64-specific preparation */
+ #if APPLEVIRTUALPLATFORM
+ 		arm64_prepare_for_sleep(true, cpu_data_ptr->cpu_number, ml_vtophys(reset_vector_vaddr));
+@@ -1287,6 +1314,12 @@ machine_track_platform_idle(boolean_t entry)
+ 	}
+ }
+ 
++/* Concrete symbol for ArmCpu weak_import under static -Wl,-kernel linking. */
++void (*arm64_platform_sleep_hook)(boolean_t boot_cpu) = NULL;
++
++/* AMFI CoreEntitlements DER stack alignment shift on 4 KiB native kernel (1 << 15 = 32 KiB). */
++SECURITY_READ_ONLY_LATE(int) unixnu_kernel_stack_shift = 15;
++
+ #if WITH_CLASSIC_S2R
+ void
+ sleep_token_buffer_init(void)

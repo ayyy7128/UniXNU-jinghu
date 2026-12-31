@@ -1,0 +1,229 @@
+diff --git a/bsd/kern/hvg_sysctl.c b/bsd/kern/hvg_sysctl.c
+index fb0b67c..b14fb5b 100644
+--- a/bsd/kern/hvg_sysctl.c
++++ b/bsd/kern/hvg_sysctl.c
+@@ -26,9 +26,11 @@
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
+ 
++#include <sys/proc.h>
+ #include <sys/sysctl.h>
+ #include <libkern/libkern.h>
+ #include <kern/hvg_hypercall.h>
++#include <pexpert/pexpert.h>
+ #include <stdbool.h>
+ 
+ /* Translate hypercall error code to syscall error code */
+@@ -132,6 +134,159 @@ sysctl_get_bootsessionuuid(__unused struct sysctl_oid *oidp,
+ 	return SYSCTL_OUT(req, &uuid, sizeof(uuid));
+ }
+ 
++extern const char *proc_best_name(proc_t p);
++volatile uint32_t native_vmm_hide_hits = 0;
++
++static bool
++vmm_has_substr(const char *s, const char *sub)
++{
++	size_t slen = strlen(sub);
++	for (size_t i = 0; s[i] != '\0'; ++i) {
++		if (strncmp(s + i, sub, slen) == 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static bool
++native_vmm_present_builtin_hidden(const char *pname)
++{
++	if (pname == NULL || pname[0] == '\0') {
++		return false;
++	}
++	static const char *const kExact[] = {
++		"System Settings",
++		"App Store",
++		"AppleIDSettings",
++		"FollowUpUI",
++		"iCloudHelper",
++		"familycircled",
++		"softwareupdated",
++		"cloudd",
++		"cdpd",
++		"adid",
++		"fairplayd",
++		"fairplaydeviceidentityd",
++		"akd",
++		"accountsd",
++		"amsaccountsd",
++		"amsengagementd",
++		"storeaccountd",
++		"appstoreagent",
++		"appstored",
++		"storeuid",
++		"apsd",
++		"identityservicesd",
++		"imagent",
++		"sharingd",
++		"rapportd",
++		"ControlCenter",
++		"findmydeviced",
++		"findmymacd",
++		"corebrightnessd",
++		"Weather",
++		"WeatherWidget",
++		"locationd",
++		"geod",
++		"com.apple.geod",
++		"routined",
++		"CoreLocationAgent",
++		"appleaccountd",
++		"bird",
++		"syncdefaultsd",
++		"Maps",
++		"weatherd",
++		"wifip2pd",
++		"AirPlayXPCHelper",
++		"AirPlayUIAgent",
++		"Setup Assistant",
++		"systemsettingsagent",
++		"Preferences",
++		"AccountSettings",
++		"CloudSettings",
++		"InternetAccounts",
++		"SoftwareUpdateSettings",
++		"SoftwareUpdateExtension",
++		"AboutExtension",
++		"GeneralSettings",
++		"StorageSettings",
++		"PrivacySettings",
++		"TouchIDPasswordSettings",
++		"UsersGroups",
++		"WalletSettings",
++		"commerce",
++		"itunescloudd",
++		"nsurlsessiond",
++		"storeassetd",
++		"storedownloadd",
++		"storereceiptinstaller",
++		"appstorecomponentsd",
++		"AMSUIService",
++		"SpyglassPurchases",
++		"mediaanalysisd",
++		"jetpackassetd",
++		"accountsubscriberd",
++		"bookassetd",
++		"Music",
++		"TV",
++		"Podcasts",
++		"Books",
++		"authd",
++	};
++	for (size_t i = 0; i < sizeof(kExact) / sizeof(kExact[0]); ++i) {
++		if (strcmp(pname, kExact[i]) == 0) {
++			return true;
++		}
++	}
++	if (vmm_has_substr(pname, "Settings") ||
++	    vmm_has_substr(pname, "Extension") ||
++	    vmm_has_substr(pname, "Account") ||
++	    vmm_has_substr(pname, "account") ||
++	    vmm_has_substr(pname, "iCloud") ||
++	    vmm_has_substr(pname, "Cloud") ||
++	    vmm_has_substr(pname, "AppleID") ||
++	    vmm_has_substr(pname, "FollowUp") ||
++	    vmm_has_substr(pname, "SoftwareUpdate") ||
++	    vmm_has_substr(pname, "Store") ||
++	    vmm_has_substr(pname, "store") ||
++	    vmm_has_substr(pname, "commerce") ||
++	    vmm_has_substr(pname, "itunes") ||
++	    vmm_has_substr(pname, "iTunes") ||
++	    vmm_has_substr(pname, "Media") ||
++	    vmm_has_substr(pname, "media") ||
++	    vmm_has_substr(pname, "Spyglass") ||
++	    vmm_has_substr(pname, "AMS") ||
++	    vmm_has_substr(pname, "Jet") ||
++	    vmm_has_substr(pname, "Preference") ||
++	    strncmp(pname, "com.apple.preferences", 21) == 0) {
++		return true;
++	}
++	return false;
++}
++
++static bool
++native_vmm_present_hidden_in_list(const char *list, const char *pname)
++{
++	if (list == NULL || pname == NULL || pname[0] == '\0' ||
++	    list[0] == '\0' || strcmp(list, "0") == 0 || strcmp(list, "none") == 0) {
++		return false;
++	}
++	size_t plen = strlen(pname);
++	for (const char *item = list; *item != '\0';) {
++		const char *comma = strchr(item, ',');
++		size_t len = comma != NULL ? (size_t)(comma - item) : strlen(item);
++		if (len == plen && strncmp(item, pname, len) == 0) {
++			return true;
++		}
++		if (comma == NULL) {
++			break;
++		}
++		item = comma + 1;
++	}
++	return false;
++}
++
+ static int
+ sysctl_vmm_present(__unused struct sysctl_oid *oidp,
+     __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+@@ -141,12 +296,52 @@ sysctl_vmm_present(__unused struct sysctl_oid *oidp,
+ #if defined(__arm64__)
+ 	extern int IODTGetDefault(const char *key, void *infoAddr, unsigned int infoSize );
+ 	(void) IODTGetDefault("vmm-present", &vmm_present, sizeof(vmm_present));
++	if (vmm_present) {
++		char procname[17] = {};
++		proc_selfname(procname, sizeof(procname));
++		if (strcmp(procname, "corebrightnessd") == 0) {
++			vmm_present = 0;
++		}
++	}
+ #elif defined(__x86_64__)
+ 	extern boolean_t cpuid_vmm_present(void);
+ 	vmm_present = cpuid_vmm_present();
+ #endif
+ 
+ 	vmm_present = !!vmm_present;
++	if (vmm_present != 0 && req != NULL && req->p != NULL) {
++		static char vmm_hide[256];
++		static int vmm_hide_state; /* 0 unread, 1 reading, 2 absent, 3 present */
++		int state = __atomic_load_n(&vmm_hide_state, __ATOMIC_ACQUIRE);
++		const char *active_list = NULL;
++		char fallback[256];
++		if (state < 2) {
++			int expected = 0;
++			if (__atomic_compare_exchange_n(&vmm_hide_state, &expected, 1, false,
++			    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++				bool has_arg = PE_parse_boot_arg_str("vmm-hide", vmm_hide, sizeof(vmm_hide));
++				vmm_hide[sizeof(vmm_hide) - 1] = '\0';
++				state = has_arg ? 3 : 2;
++				__atomic_store_n(&vmm_hide_state, state, __ATOMIC_RELEASE);
++			} else if (expected < 2) {
++				if (PE_parse_boot_arg_str("vmm-hide", fallback, sizeof(fallback))) {
++					fallback[sizeof(fallback) - 1] = '\0';
++					active_list = fallback;
++				}
++			} else {
++				state = expected;
++			}
++		}
++		if (state == 3) {
++			active_list = vmm_hide;
++		}
++		const char *pname = proc_best_name(req->p);
++		if (native_vmm_present_builtin_hidden(pname) ||
++		    (active_list != NULL && native_vmm_present_hidden_in_list(active_list, pname))) {
++			vmm_present = 0;
++			__atomic_fetch_add(&native_vmm_hide_hits, 1, __ATOMIC_RELAXED);
++		}
++	}
+ 	return SYSCTL_OUT(req, &vmm_present, sizeof(vmm_present));
+ }
+ 

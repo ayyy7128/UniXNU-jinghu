@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Xiaomi Pad 7 Ultra (jinghu / O80 / XRING O1) board device tree for UniXNU macOS 27.3.
+ *
+ * Baselines:
+ *   - Shared XRING O1 SoC DTSI: liang1228/UniXNU-xring-o1-common (dts/xring-o1.dtsi)
+ *   - Live FDT & /proc/iomem from device jinghu-hardware (OS4.0.5.0.XOXCNXM / Android 17 / Linux 6.18.21)
+ *   - Verified Project Silicium UEFI & WoA drivers (F:\WOA\jinghu_woa\v2_reboot\drivers_verified_jinghu)
+ */
+
+/dts-v1/;
+/include/ "xring-o1.dtsi"
+
+/ {
+    model = "XiaoMi Xring_o1 O80 PAD";
+    compatible = "XiaoMi,Xring_o1-o80-pad", "XiaoMi,Franklin1-o80-pad", "xring,o1";
+
+    bluetooth {
+        device_type = "bluetooth";
+        compatible = "mediatek,mt6639-bt";
+        unixnu,adt-name = "bluetooth";
+        transport-encoding = <1>;
+        transport-speed = <3200000>;
+        status = "okay";
+    };
+
+    /*
+     * Live 12 GiB 3-bank physical RAM verified on jinghu (jinghu-hardware):
+     *   - Bank 0: 0x000000000..0x0bfffffff (3 GiB, fragmented by TEE/XHEE/ADSP/DPU/rsv_mem_wifi_dma@5dc80000)
+     *   - Bank 1: 0x100000000..0x2ffffffff (8 GiB; only last 8 KiB border_prot_mem1@2ffffe000 reserved)
+     *   - Bank 2: 0x800000000..0x83fffffff (1 GiB; upper carveout reserved, omitted)
+     * Expose Bank 1 contiguous 8 GiB minus 8 KiB matching MemoryMapLib.c (0x100000000..0x2FFFFE000).
+     */
+    memory@100000000 {
+        device_type = "memory";
+        reg = <0x1 0x0 0x1 0xFFFFE000>;
+    };
+};
+
+/*
+ * XRING O1 3-cluster AMP topology for XNU Edge Scheduler (HAS_MCORE=1, MAX_CPU_CLUSTERS=3):
+ *   - E (Efficiency): cpu0..cpu1 (2x Cortex-A520) + cpu2..cpu3 (2x Cortex-A725L)
+ *   - M (Performance): cpu4..cpu7 (4x Cortex-A725H @ 3.04 GHz)
+ *   - P (Super):       cpu8..cpu9 (2x Cortex-X925  @ 3.69 GHz)
+ */
+&cpu0 { unixnu,cluster-type = "E"; };
+&cpu1 { unixnu,cluster-type = "E"; };
+&cpu2 { unixnu,cluster-type = "E"; };
+&cpu3 { unixnu,cluster-type = "E"; };
+&cpu4 { unixnu,cluster-type = "M"; };
+&cpu5 { unixnu,cluster-type = "M"; };
+&cpu6 { unixnu,cluster-type = "M"; };
+&cpu7 { unixnu,cluster-type = "M"; };
+&cpu8 { unixnu,cluster-type = "P"; };
+&cpu9 { unixnu,cluster-type = "P"; };
+
+/*
+ * XRING O1 UFS 4.0/4.1 controller (dwc_ufs@e1a40000).
+ * Omit FDT interrupts on polled nodes so IODTMapInterruptsSharing does not chase FDT phandles.
+ */
+&ufs {
+    status = "okay";
+    /delete-property/ interrupts;
+};
+
+/* Non-secure PERI_CRG, all 6 DW APB GPIO banks, SPMI & PERI_IOM */
+&peri_crg {
+    status = "okay";
+};
+
+&gpio0 { status = "okay"; };
+&gpio1 { status = "okay"; };
+&gpio2 { status = "okay"; };
+&gpio3 { status = "okay"; };
+&gpio4 { status = "okay"; };
+&gpio5 { status = "okay"; };
+
+&spmi {
+    status = "okay";
+};
+
+&peri_iom {
+    status = "okay";
+};
+
+/*
+ * USB-C DWC3 Device/Host MMIO blocks (USB OTG enable on jinghu is PAD_GPIO_229 / GPIO7 bit 14).
+ * I2C12 hosts PTN3222 @ 0x4F.
+ */
+&i2c12 {
+    status = "okay";
+    /delete-property/ interrupts;
+};
+
+&hss1_crg {
+    status = "okay";
+};
+
+&lpis_actrl {
+    status = "okay";
+};
+
+&usb_sctrl {
+    status = "okay";
+};
+
+&usb_combophy_apb {
+    status = "okay";
+};
+
+&usb_combophy_tca {
+    status = "okay";
+};
+
+&dwc3 {
+    status = "okay";
+    /delete-property/ interrupts;
+};
+
+/*
+ * Board I2C buses verified on jinghu:
+ *   - I2C6 : SC6601A sub-PMIC / fast charge (also shared with DP Alt-Mode)
+ *   - I2C9 : bq27z561 fuel gauge slave
+ *   - I2C10: Nanosic 8030 Pogo keyboard/trackpad cover (nanosic@4c)
+ *   - I2C20: bq27z561 fuel gauge master
+ * Note: Unlike violin (LCD + dual KTZ8866A on I2C3/I2C11), jinghu uses an OLED panel
+ * with DPU/DSI DCS backlight (panel0-backlight under e7000000.dpu), so I2C3/I2C11 stay disabled.
+ */
+&i2c6 {
+    status = "okay";
+    /delete-property/ interrupts;
+};
+
+&i2c9 {
+    status = "okay";
+    /delete-property/ interrupts;
+};
+
+&i2c10 {
+    status = "okay";
+    /delete-property/ interrupts;
+};
+
+&i2c20 {
+    status = "okay";
+    /delete-property/ interrupts;
+};
+
+/*
+ * jinghu (Xiaomi Pad 7 Ultra / O80) verified board-specific peripherals (from live_fdt.dts & WoA):
+ *   - Display   : 3200x2136 120Hz OLED, DPU @ 0xE7000000, default FB @ 0x29BFF000, DSI DCS panel0-backlight
+ *   - GPU       : ARM Immortalis-G925 MC16 (PAN_ARCH=13, GPU_ID=0xd8300015, CSF v13)
+ *   - Touch/Pen : Goodix 7997F (goodix_brl) on SPI9 @ 0xE1507000 + FF-A xsp1, CS=GPIO2[16], RST=GPIO2[10], IRQ=GPIO2[12]
+ *   - Pogo Kbd  : Nanosic 8030 on I2C10 @ 0xEC10A000 (0x4C)
+ *   - Audio     : 8 speakers — 4x Cirrus CS35L43 tweeters + 4x CS35L45 woofers (PAD_GPIO_066 boost)
+ *   - Wireless  : MediaTek MT6639 Wi-Fi 7 (PCIe @ 0xCE400000) & Bluetooth (UART)
+ *   - Battery   : bq27z561 + SC6601A
+ *   - Console   : PStore ramoops @ 0xA0040000 (NEVER touch TrustZone dwuart3 @ 0xEC118000!)
+ *   - Watchdog  : DW_APB_WDT0 @ 0xEC00C000 (256s hardware timeout, feed CRR @ +0x0C with 0x76)
+ */

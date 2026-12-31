@@ -1,0 +1,1749 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// JinghuStatus.swift — Xiaomi Pad 7 Ultra (jinghu / O80 / XRING O1)
+// Native macOS 27.3 Hardware Diagnostics, Live Telemetry & Control Center App
+// Inspired by ErhaiStatus (onepluspad-2pro-macos) & UniXNU-sheng diagnostics.
+import AppKit
+import CoreAudio
+import CoreBluetooth
+import CoreGraphics
+import Darwin
+import Foundation
+import IOKit
+import IOKit.pwr_mgt
+import Metal
+import QuartzCore
+
+private func isConsoleLocked() -> Bool {
+    let root = IORegistryGetRootEntry(kIOMainPortDefault)
+    guard root != 0 else { return false }
+    defer { IOObjectRelease(root) }
+    guard let prop = IORegistryEntryCreateCFProperty(
+        root, "IOConsoleLocked" as CFString, kCFAllocatorDefault, 0
+    )?.takeRetainedValue() else {
+        return false
+    }
+    return (prop as? Bool) == true
+}
+
+// MARK: - Embedded Xiaomi Focus Pen (M80P / P81C) BLE & Dock Controller
+
+private func cbDynKey(_ sym: String) -> String? {
+    guard let ptr = dlsym(UnsafeMutableRawPointer(bitPattern: -2), sym) else { return nil }
+    return ptr.assumingMemoryBound(to: Unmanaged<NSString>?.self).pointee?.takeUnretainedValue() as String?
+}
+
+private final class FocusPenController: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
+    private var cm: CBCentralManager?
+    private var activePeripheral: CBPeripheral?
+    private var cachedPeripheral: CBPeripheral?
+    private var autoConnectAttempted = false
+    private let defaultKnownPenUUID = "998020E3-1358-4572-EFFD-FC9E2F537C9A"
+
+    var statusText: String = "等待解锁后初始化蓝牙…"
+    var connectedBattery: Int? = nil
+    var logLines: [String] = []
+    var onStateChanged: (() -> Void)?
+
+    override init() {
+        super.init()
+        let dnc = DistributedNotificationCenter.default()
+        dnc.addObserver(self, selector: #selector(onSessionReady),
+                        name: Notification.Name("com.apple.screenIsUnlocked"), object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(onSessionReady),
+            name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
+    }
+
+    func startIfUnlocked() {
+        if isConsoleLocked() {
+            statusText = "锁屏中，解锁桌面后自动连接 Focus Pen…"
+            appendLog("Console locked at launch; deferring CoreBluetooth init")
+        } else {
+            initCentralManager()
+        }
+    }
+
+    @objc func onSessionReady() {
+        if isConsoleLocked() { return }
+        if cm == nil || cm?.state == .unauthorized {
+            appendLog("Desktop active: initializing CoreBluetooth for Focus Pen")
+            initCentralManager()
+        }
+    }
+
+    private func appendLog(_ s: String) {
+        let df = DateFormatter(); df.dateFormat = "HH:mm:ss"
+        let line = "[\(df.string(from: Date()))] \(s)"
+        logLines.append(line)
+        if logLines.count > 80 { logLines.removeFirst(logLines.count - 80) }
+        DispatchQueue.main.async { self.onStateChanged?() }
+    }
+
+    private func initCentralManager() {
+        let mgr = CBCentralManager(delegate: self, queue: nil)
+        cm = mgr
+        let sel = NSSelectorFromString("sharedPairingAgent")
+        if mgr.responds(to: sel), let pa = mgr.perform(sel)?.takeUnretainedValue() as? NSObject {
+            let setDel = NSSelectorFromString("setDelegate:")
+            if pa.responds(to: setDel) { _ = pa.perform(setDel, with: self) }
+        }
+    }
+
+    private func buildConnectOpts() -> [String: Any] {
+        var opts: [String: Any] = [
+            CBConnectPeripheralOptionNotifyOnConnectionKey: true,
+            CBConnectPeripheralOptionNotifyOnDisconnectionKey: true,
+            CBConnectPeripheralOptionNotifyOnNotificationKey: true
+        ]
+        if let k = cbDynKey("CBConnectPeripheralOptionDoNotDisconnectOnEncryptionFailure") { opts[k] = true }
+        if let k = cbDynKey("CBConnectPeripheralOptionResetDisconnectionHistory") { opts[k] = true }
+        if let k = cbDynKey("CBConnectPeripheralOptionConnectionCompleteAfterPoll") { opts[k] = false }
+        if let k = cbDynKey("CBConnectPeripheralOptionEnableTransportBridgingKey") { opts[k] = false }
+        return opts
+    }
+
+    private func pairingAgent() -> NSObject? {
+        guard let cm = cm else { return nil }
+        let sel = NSSelectorFromString("sharedPairingAgent")
+        guard cm.responds(to: sel) else { return nil }
+        return cm.perform(sel)?.takeUnretainedValue() as? NSObject
+    }
+
+    private func pairJustWorks(_ p: CBPeripheral) {
+        guard let agent = pairingAgent() else { return }
+        let sOpt = NSSelectorFromString("pairPeer:options:")
+        var opts: [String: Any] = [:]
+        if let k = cbDynKey("CBPairingOptionsUseMITMAuthentication") { opts[k] = false }
+        if let k = cbDynKey("CBPairingOptionsDistributeIRK") { opts[k] = true }
+        if let k = cbDynKey("CBMsgArgPairingOptionsDisableCTKD") { opts[k] = true }
+        if agent.responds(to: sOpt), !opts.isEmpty, let imp = agent.method(for: sOpt) {
+            typealias Fn = @convention(c) (AnyObject, Selector, AnyObject, AnyObject) -> Void
+            unsafeBitCast(imp, to: Fn.self)(agent, sOpt, p, opts as NSDictionary)
+            appendLog("Just-Works pairPeer:options: triggered")
+            return
+        }
+        let s = NSSelectorFromString("pairPeer:")
+        if agent.responds(to: s) { _ = agent.perform(s, with: p) }
+    }
+
+    func connectKnownPen(auto: Bool = false) {
+        guard let cm = cm, cm.state == .poweredOn else {
+            statusText = "蓝牙未就绪或未授权（请检查系统设置 → 隐私与安全性 → 蓝牙）"
+            onStateChanged?()
+            return
+        }
+        let uStr = UserDefaults.standard.string(forKey: "KnownFocusPenUUID") ?? defaultKnownPenUUID
+        guard let u = UUID(uuidString: uStr) else { return }
+        let list = cm.retrievePeripherals(withIdentifiers: [u])
+        if let p = list.first {
+            cachedPeripheral = p
+            if !auto || activePeripheral == nil {
+                activePeripheral = p
+                p.delegate = self
+                statusText = "已挂起直连监听 \(p.name ?? "Focus Pen")（唤醒笔即秒连）…"
+                appendLog("PENDING_CONNECT \(p.identifier.uuidString)")
+                cm.connect(p, options: buildConnectOpts())
+            }
+        } else if !auto {
+            rescan()
+        }
+        onStateChanged?()
+    }
+
+    func rescan() {
+        guard let cm = cm, cm.state == .poweredOn else { return }
+        autoConnectAttempted = false
+        cm.stopScan()
+        cm.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
+        statusText = "正在扫描 Xiaomi Focus Pen (20s)…"
+        appendLog("Started 20s BLE scan")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20.0) { [weak self] in
+            guard let self = self, let cm = self.cm, cm.isScanning else { return }
+            cm.stopScan()
+            self.appendLog("Auto-stopped BLE scan after 20s (pending connect remains active)")
+        }
+    }
+
+    func forcePair() {
+        guard let p = activePeripheral ?? cachedPeripheral else {
+            appendLog("无已连接或已缓存的 Focus Pen")
+            return
+        }
+        if let agent = pairingAgent() {
+            let unpair = NSSelectorFromString("unpairPeer:")
+            if agent.responds(to: unpair) { _ = agent.perform(unpair, with: p) }
+        }
+        pairJustWorks(p)
+        statusText = "正在发起 Just-Works 安全配对 (0x1812)…"
+        onStateChanged?()
+    }
+
+    func disconnect() {
+        if let p = activePeripheral {
+            cm?.cancelPeripheralConnection(p)
+            activePeripheral = nil
+            autoConnectAttempted = false
+            statusText = "已断开 Focus Pen"
+            appendLog("Disconnected")
+        }
+    }
+
+    func setDockTxMode(_ mode: Int32, desc: String) {
+        var val = mode
+        let rc = sysctlbyname("kern.jinghu_dock_tx", nil, nil, &val, MemoryLayout<Int32>.size)
+        if rc == 0 {
+            statusText = "磁吸笔座：\(desc) 已下发"
+            appendLog("DOCK_TX mode=\(mode) (\(desc)) -> OK")
+        } else {
+            let err = errno
+            let reason = (err == EACCES) ? "请先把笔磁吸贴合到平板顶部笔座" : "errno=\(err)"
+            statusText = "磁吸笔座未启动：\(reason)"
+            appendLog("DOCK_TX mode=\(mode) FAILED (\(reason))")
+        }
+        onStateChanged?()
+    }
+
+    func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        appendLog("CBCentralManager state=\(central.state.rawValue)")
+        switch central.state {
+        case .poweredOn:
+            statusText = "蓝牙已就绪 · 自动监听 Xiaomi Focus Pen"
+            connectKnownPen(auto: true)
+            rescan()
+        case .unauthorized:
+            statusText = "蓝牙权限未授予：请在「系统设置 → 隐私与安全性 → 蓝牙」中允许 JinghuStatus"
+        case .poweredOff:
+            statusText = "蓝牙未开启"
+        default:
+            statusText = "蓝牙状态 \(central.state.rawValue)"
+        }
+        onStateChanged?()
+    }
+
+    func centralManager(_ central: CBCentralManager, didDiscover p: CBPeripheral,
+                        advertisementData adv: [String: Any], rssi RSSI: NSNumber) {
+        let name = (p.name ?? (adv[CBAdvertisementDataLocalNameKey] as? String) ?? "").lowercased()
+        let svcs = (adv[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID])?.map { $0.uuidString.uppercased() } ?? []
+        let exact = name.contains("focus pen") || name.contains("xiaomi stylus") || svcs.contains("FEF5")
+        if exact && !autoConnectAttempted && activePeripheral?.state != .connected {
+            autoConnectAttempted = true
+            UserDefaults.standard.set(p.identifier.uuidString, forKey: "KnownFocusPenUUID")
+            activePeripheral = p
+            cachedPeripheral = p
+            p.delegate = self
+            central.stopScan()
+            statusText = "发现 \(p.name ?? "Focus Pen")，正在连接…"
+            appendLog("AUTO_CONNECT \(p.identifier.uuidString) rssi=\(RSSI)")
+            central.connect(p, options: buildConnectOpts())
+        }
+    }
+
+    func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        central.stopScan()
+        statusText = "已连接 \(peripheral.name ?? "Focus Pen") · 正在同步服务…"
+        appendLog("CONNECTED \(peripheral.identifier.uuidString)")
+        peripheral.delegate = self
+        if let agent = pairingAgent() {
+            let sel = NSSelectorFromString("isPeerPaired:")
+            if agent.responds(to: sel), let imp = agent.method(for: sel) {
+                typealias Fn = @convention(c) (AnyObject, Selector, AnyObject) -> ObjCBool
+                if !unsafeBitCast(imp, to: Fn.self)(agent, sel, peripheral).boolValue {
+                    pairJustWorks(peripheral)
+                }
+            }
+        }
+        peripheral.discoverServices(nil)
+    }
+
+    func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        activePeripheral = nil
+        autoConnectAttempted = false
+        statusText = "Focus Pen 已断开，挂起等待重连…"
+        appendLog("DISCONNECTED: \(error?.localizedDescription ?? "normal")")
+        connectKnownPen(auto: true)
+    }
+
+    @objc(pairingAgent:didRequestPairingForPeer:type:passkey:)
+    func pairingAgentDidRequestPairing(_ agent: AnyObject, peer: AnyObject, type: Int, passkey: NSNumber?) {
+        let sel = NSSelectorFromString("respondToPairingRequest:type:accept:data:")
+        guard let a = agent as? NSObject, a.responds(to: sel), let imp = a.method(for: sel) else { return }
+        typealias Fn = @convention(c) (AnyObject, Selector, AnyObject, Int, ObjCBool, AnyObject?) -> Void
+        unsafeBitCast(imp, to: Fn.self)(a, sel, peer, type, ObjCBool(true), nil)
+        appendLog("PAIR_REQ accepted (type=\(type))")
+    }
+
+    @objc(pairingAgent:peerDidCompletePairing:)
+    func pairingAgentPeerDidCompletePairing(_ agent: AnyObject, peer: AnyObject) {
+        statusText = "安全配对完成 (enc=1) · Focus Pen 已就绪"
+        appendLog("PAIR_COMPLETE OK")
+        activePeripheral?.discoverServices(nil)
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+        for s in peripheral.services ?? [] { peripheral.discoverCharacteristics(nil, for: s) }
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        for c in service.characteristics ?? [] {
+            let u = c.uuid.uuidString.uppercased()
+            if c.properties.contains(.read) && ["2A19", "2A50"].contains(u) { peripheral.readValue(for: c) }
+            if c.properties.contains(.notify) || c.properties.contains(.indicate) { peripheral.setNotifyValue(true, for: c) }
+        }
+        statusText = "Focus Pen 已连接就绪" + (connectedBattery.map { " · 电量 \($0)%" } ?? "")
+        onStateChanged?()
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
+        if characteristic.uuid.uuidString.uppercased() == "2A19", let pct = characteristic.value?.first {
+            connectedBattery = Int(pct)
+            statusText = "已连接 \(peripheral.name ?? "Focus Pen") · 电量 \(pct)%"
+            onStateChanged?()
+        }
+    }
+}
+
+// MARK: - Low-Level System / IOKit / Sysctl Readers (Zero sudo required)
+
+private func readSysctlString(_ name: String) -> String? {
+    var size: Int = 0
+    guard sysctlbyname(name, nil, &size, nil, 0) == 0, size > 0 else { return nil }
+    var buf = [CChar](repeating: 0, count: size + 1)
+    guard sysctlbyname(name, &buf, &size, nil, 0) == 0 else { return nil }
+    return String(cString: buf).trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+private func readSysctlInt32(_ name: String) -> Int32? {
+    var val: Int32 = 0
+    var size = MemoryLayout<Int32>.size
+    guard sysctlbyname(name, &val, &size, nil, 0) == 0 else { return nil }
+    return val
+}
+
+private func readSysctlUInt64(_ name: String) -> UInt64? {
+    var val: UInt64 = 0
+    var size = MemoryLayout<UInt64>.size
+    guard sysctlbyname(name, &val, &size, nil, 0) == 0 else { return nil }
+    return val
+}
+
+private func readIORegProperties(className: String) -> [String: Any] {
+    guard let match = IOServiceMatching(className) else { return [:] }
+    let svc = IOServiceGetMatchingService(kIOMainPortDefault, match)
+    guard svc != 0 else { return [:] }
+    defer { IOObjectRelease(svc) }
+    var props: Unmanaged<CFMutableDictionary>?
+    guard IORegistryEntryCreateCFProperties(svc, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+          let dict = props?.takeRetainedValue() as? [String: Any] else {
+        return [:]
+    }
+    return dict
+}
+
+private func readIORegNamedProperty(serviceName: String, key: String) -> Any? {
+    guard let match = IOServiceNameMatching(serviceName) else { return nil }
+    let svc = IOServiceGetMatchingService(kIOMainPortDefault, match)
+    guard svc != 0 else { return nil }
+    defer { IOObjectRelease(svc) }
+    return IORegistryEntryCreateCFProperty(svc, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+}
+
+private func readNetworkBytes() -> (rx: UInt64, tx: UInt64, en0Ip: String?) {
+    var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+    guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else { return (0, 0, nil) }
+    defer { freeifaddrs(ifaddrPtr) }
+    var rx: UInt64 = 0
+    var tx: UInt64 = 0
+    var ip: String?
+    var ptr: UnsafeMutablePointer<ifaddrs>? = first
+    while let cur = ptr {
+        let name = String(cString: cur.pointee.ifa_name)
+        if name.hasPrefix("en") {
+            if let sa = cur.pointee.ifa_addr {
+                if sa.pointee.sa_family == UInt8(AF_LINK), let data = cur.pointee.ifa_data {
+                    let ifd = data.assumingMemoryBound(to: if_data.self).pointee
+                    rx &+= UInt64(ifd.ifi_ibytes)
+                    tx &+= UInt64(ifd.ifi_obytes)
+                } else if sa.pointee.sa_family == UInt8(AF_INET) && ip == nil {
+                    var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                        let s = String(cString: host)
+                        if !s.hasPrefix("169.254.") && s != "127.0.0.1" { ip = s }
+                    }
+                }
+            }
+        }
+        ptr = cur.pointee.ifa_next
+    }
+    return (rx, tx, ip)
+}
+
+private func readMemoryStats() -> (usedGB: Double, totalGB: Double, pct: Double) {
+    let total = Double(ProcessInfo.processInfo.physicalMemory)
+    var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride)
+    var vmStat = vm_statistics64()
+    let kr = withUnsafeMutablePointer(to: &vmStat) {
+        $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+            host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count)
+        }
+    }
+    guard kr == KERN_SUCCESS else { return (0, total / 1_073_741_824.0, 0) }
+    let page = Double(vm_kernel_page_size)
+    let used = Double(vmStat.active_count + vmStat.wire_count + vmStat.compressor_page_count) * page
+    let usedGB = used / 1_073_741_824.0
+    let totalGB = total / 1_073_741_824.0
+    return (usedGB, totalGB, min(100.0, max(0.0, (used / total) * 100.0)))
+}
+
+private func readCpuLoadAvg() -> (Double, Double, Double) {
+    var loads = [Double](repeating: 0, count: 3)
+    if getloadavg(&loads, 3) == 3 {
+        return (loads[0], loads[1], loads[2])
+    }
+    return (0, 0, 0)
+}
+
+private func readUptimeString() -> String {
+    var bt = timeval()
+    var sz = MemoryLayout<timeval>.size
+    var mib: [Int32] = [CTL_KERN, KERN_BOOTTIME]
+    guard sysctl(&mib, 2, &bt, &sz, nil, 0) == 0 else { return "--" }
+    let sec = max(0, Int(Date().timeIntervalSince1970) - bt.tv_sec)
+    let h = sec / 3600
+    let m = (sec % 3600) / 60
+    let s = sec % 60
+    if h > 0 { return String(format: "%dh %02dm", h, m) }
+    return String(format: "%dm %02ds", m, s)
+}
+
+private func readAudioOutputName() -> String {
+    var devId = AudioDeviceID(0)
+    var propSize = UInt32(MemoryLayout<AudioDeviceID>.size)
+    var addr = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &propSize, &devId) == noErr,
+          devId != 0 else { return "未检测到音频设备" }
+    var name: CFString = "" as CFString
+    propSize = UInt32(MemoryLayout<CFString>.size)
+    var nameAddr = AudioObjectPropertyAddress(
+        mSelector: kAudioObjectPropertyName,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    if AudioObjectGetPropertyData(devId, &nameAddr, 0, nil, &propSize, &name) == noErr {
+        return name as String
+    }
+    return "音频输出已就绪"
+}
+
+private func readDisplayInfo() -> (w: Int, h: Int, lw: Int, lh: Int, hz: Double) {
+    let did = CGMainDisplayID()
+    guard let mode = CGDisplayCopyDisplayMode(did) else { return (3200, 2136, 1600, 1068, 120.0) }
+    return (mode.pixelWidth, mode.pixelHeight, mode.width, mode.height, mode.refreshRate)
+}
+
+// MARK: - Live Telemetry Snapshot Model
+
+private enum CheckLevel {
+    case ok, warn, fail
+    var color: NSColor {
+        switch self {
+        case .ok:   return NSColor(red: 0.19, green: 0.82, blue: 0.35, alpha: 1.0)
+        case .warn: return NSColor(red: 1.00, green: 0.62, blue: 0.04, alpha: 1.0)
+        case .fail: return NSColor(red: 1.00, green: 0.27, blue: 0.23, alpha: 1.0)
+        }
+    }
+    var badge: String {
+        switch self {
+        case .ok:   return "正常"
+        case .warn: return "待机"
+        case .fail: return "异常"
+        }
+    }
+}
+
+private struct SubsystemItem {
+    let icon: String
+    let title: String
+    let summary: String
+    let detail: String
+    let level: CheckLevel
+}
+
+private struct TelemetrySnapshot {
+    var timestamp = Date()
+    // Display
+    var dispPxW = 3200
+    var dispPxH = 2136
+    var dispLogW = 1600
+    var dispLogH = 1068
+    var dispHz = 120.0
+    var tbuFlips: UInt64 = 0
+    var tbuFaults: Int = 0
+    var brightnessPct: Int = 50
+    // DVFS & CPU/GPU/DDR
+    var dvfsTier: Int = 1
+    var cpuMhz: [Int] = [1411, 1536, 2083, 2592]
+    var gpuMhz: Int = 806
+    var ddrMbps: Int = 6400
+    var schedName: String = "edge"
+    var perfLevels: Int = 3
+    var loadAvg: (Double, Double, Double) = (0, 0, 0)
+    var uptimeStr: String = "--"
+    // Mali GPU
+    var metalName: String = "ARM Immortalis-G925 MC16"
+    var maliTpc: Int = 1
+    var maliJobIrqs: UInt64 = 0
+    var maliStorms: Int = 0
+    var maliDirtySync: UInt64 = 0
+    var maliSeedSkips: UInt64 = 0
+    var maliDrainUs: Int = 400
+    var metalMaxWorkingSetMB: Int = 768
+    // VDEC
+    var vdecReady = false
+    var vdecHwOn = false
+    var vdecClkMhz = 0
+    var vdecPoffCount = 0
+    var vdecOkFrames = 0
+    var vdecErrFrames = 0
+    var vdecRaw = ""
+    // Battery & Charging
+    var battSoc = 0
+    var battMv = 0
+    var battMa = 0
+    var battWatts = 0.0
+    var battTempC = 0.0
+    var battCharging = false
+    var battExtConnected = false
+    var cpDiag = ""
+    // Memory & Network
+    var memUsedGB = 0.0
+    var memTotalGB = 12.0
+    var memPct = 0.0
+    var netRxBytes: UInt64 = 0
+    var netTxBytes: UInt64 = 0
+    var netRxKBps = 0.0
+    var netTxKBps = 0.0
+    var wifiIp: String?
+    // Peripherals
+    var touchClkKhz = 0
+    var audioDevice = ""
+    var stylusRaw = ""
+    var dpRaw = ""
+    var npuRaw = ""
+    var fpHudState = ""
+    var fpDaemonAlive = false
+    var perfDiagRaw = ""
+}
+
+private final class TelemetryCollector {
+    private var prevRx: UInt64 = 0
+    private var prevTx: UInt64 = 0
+    private var prevNetTime: Date?
+    private let metalDev: MTLDevice? = MTLCreateSystemDefaultDevice()
+
+    func collect() -> TelemetrySnapshot {
+        var s = TelemetrySnapshot()
+        s.timestamp = Date()
+
+        let disp = readDisplayInfo()
+        s.dispPxW = disp.w; s.dispPxH = disp.h
+        s.dispLogW = disp.lw; s.dispLogH = disp.lh
+        s.dispHz = disp.hz
+
+        s.schedName = readSysctlString("kern.sched") ?? "edge"
+        s.perfLevels = Int(readSysctlInt32("hw.nperflevels") ?? 3)
+        s.loadAvg = readCpuLoadAvg()
+        s.uptimeStr = readUptimeString()
+        s.maliDrainUs = Int(readSysctlInt32("kern.jinghu_mali_drain_us") ?? 400)
+
+        if let dev = metalDev {
+            s.metalName = dev.name
+            s.metalMaxWorkingSetMB = Int(dev.recommendedMaxWorkingSetSize / (1024 * 1024))
+        }
+
+        // Parse jinghu-perf-diag from backlight IOService
+        let blProps = readIORegProperties(className: "AppleARMBacklight")
+        if let diag = blProps["jinghu-perf-diag"] as? String {
+            s.perfDiagRaw = diag
+            parsePerfDiag(diag, into: &s)
+        }
+        if let dispParams = blProps["IODisplayParameters"] as? [String: Any],
+           let br = dispParams["brightness"] as? [String: Any],
+           let val = br["value"] as? Int, let mx = br["max"] as? Int, mx > 0 {
+            s.brightnessPct = Int(round(Double(val) * 100.0 / Double(mx)))
+        }
+
+        // Battery / 120W Charge Pump from IOPMPowerSource
+        let batt = readIORegProperties(className: "IOPMPowerSource")
+        s.battSoc = batt["CurrentCapacity"] as? Int ?? 0
+        s.battMv = batt["Voltage"] as? Int ?? 0
+        s.battMa = batt["Amperage"] as? Int ?? 0
+        s.battWatts = Double(s.battMv) * Double(s.battMa) / 1_000_000.0
+        if let t = batt["Temperature"] as? Int {
+            s.battTempC = Double(t) / 100.0
+        }
+        s.battCharging = (batt["IsCharging"] as? Bool) ?? false
+        s.battExtConnected = (batt["ExternalConnected"] as? Bool) ?? false
+        s.cpDiag = batt["CpDiag"] as? String ?? ""
+
+        // VDEC
+        if let vdec = readSysctlString("kern.jinghu_vdec_status") {
+            s.vdecRaw = vdec
+            s.vdecReady = vdec.contains("ready=1")
+            s.vdecHwOn = vdec.contains("hw=1")
+            s.vdecClkMhz = extractInt(vdec, pattern: #"clk=(\d+)MHz"#) ?? 0
+            s.vdecPoffCount = extractInt(vdec, pattern: #"poff=(\d+)"#) ?? 0
+            s.vdecOkFrames = extractInt(vdec, pattern: #"dec\(ok=(\d+)"#) ?? 0
+            s.vdecErrFrames = extractInt(vdec, pattern: #"err=(\d+)"#) ?? 0
+        }
+
+        // Stylus, DP & NPU
+        s.stylusRaw = readSysctlString("kern.jinghu_stylus_status") ?? ""
+        s.dpRaw = readSysctlString("kern.jinghu_dp_status") ?? ""
+        s.npuRaw = readSysctlString("kern.jinghu_npu_status") ?? ""
+
+        // Fingerprint HUD & daemon
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: "/var/run/jinghu-fp-hud-state")),
+           let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           let st = dict["state"] as? String {
+            s.fpHudState = st
+        }
+        s.fpDaemonAlive = FileManager.default.fileExists(atPath: "/var/db/jinghu-fp/reefs.bin")
+
+        // Memory
+        let mem = readMemoryStats()
+        s.memUsedGB = mem.usedGB; s.memTotalGB = mem.totalGB; s.memPct = mem.pct
+
+        // Network
+        let net = readNetworkBytes()
+        s.netRxBytes = net.rx; s.netTxBytes = net.tx; s.wifiIp = net.en0Ip
+        if let prevT = prevNetTime {
+            let dt = max(0.2, s.timestamp.timeIntervalSince(prevT))
+            if net.rx >= prevRx { s.netRxKBps = Double(net.rx - prevRx) / 1024.0 / dt }
+            if net.tx >= prevTx { s.netTxKBps = Double(net.tx - prevTx) / 1024.0 / dt }
+        }
+        prevRx = net.rx; prevTx = net.tx; prevNetTime = s.timestamp
+
+        // Audio
+        s.audioDevice = readAudioOutputName()
+
+        return s
+    }
+
+    private func parsePerfDiag(_ s: String, into snap: inout TelemetrySnapshot) {
+        snap.maliJobIrqs = UInt64(extractInt(s, pattern: #"j=(\d+)"#) ?? 0)
+        snap.maliStorms = extractInt(s, pattern: #"s=(\d+)"#) ?? 0
+        snap.maliTpc = extractInt(s, pattern: #"tpc=(\d+)"#) ?? 1
+        snap.maliDirtySync = UInt64(extractInt(s, pattern: #"ms=(\d+)/"#) ?? 0)
+        snap.maliSeedSkips = UInt64(extractInt(s, pattern: #"ms=\d+/(\d+)/"#) ?? 0)
+        snap.tbuFlips = UInt64(extractInt(s, pattern: #"tbu=(\d+)"#) ?? 0)
+        snap.tbuFaults = extractInt(s, pattern: #",e(\d+)/"#) ?? 0
+        snap.touchClkKhz = extractInt(s, pattern: #"tch=(\d+)/"#) ?? 0
+        let tier = extractInt(s, pattern: #"t=(\d+)"#) ?? 1
+        snap.dvfsTier = tier
+        switch tier {
+        case 0:
+            snap.cpuMhz = [1037, 1200, 1344, 1891]
+            snap.gpuMhz = 384
+            snap.ddrMbps = 3200
+        case 2:
+            snap.cpuMhz = [1795, 1891, 3043, 3398]
+            snap.gpuMhz = 1200
+            snap.ddrMbps = 9600
+        default:
+            snap.cpuMhz = [1411, 1536, 2083, 2592]
+            snap.gpuMhz = 806
+            snap.ddrMbps = 6400
+        }
+    }
+
+    private func extractInt(_ text: String, pattern: String) -> Int? {
+        guard let re = try? NSRegularExpression(pattern: pattern),
+              let m = re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              m.numberOfRanges >= 2,
+              let r = Range(m.range(at: 1), in: text) else { return nil }
+        return Int(text[r])
+    }
+
+    func buildSubsystemChecks(_ s: TelemetrySnapshot) -> [SubsystemItem] {
+        var items: [SubsystemItem] = []
+
+        // 1. Display & OLED 120Hz
+        items.append(SubsystemItem(
+            icon: "display",
+            title: "14\" OLED 屏幕与零拷贝显示",
+            summary: "\(s.dispPxW)×\(s.dispPxH) @ \(Int(round(s.dispHz)))Hz · 亮度 \(s.brightnessPct)%",
+            detail: "RCH9 TBU 零拷贝翻帧 \(s.tbuFlips) 次 · 故障 \(s.tbuFaults)",
+            level: (s.dispHz >= 119.0 && s.tbuFaults == 0) ? .ok : .warn
+        ))
+
+        // 2. Mali GPU
+        items.append(SubsystemItem(
+            icon: "cpu.fill",
+            title: "Immortalis-G925 MC16 GPU",
+            summary: "Metal V2 · \(s.gpuMhz) MHz · TPC=\(s.maliTpc) · 显存配额 \(s.metalMaxWorkingSetMB)MB",
+            detail: "硬件 IRQ \(s.maliJobIrqs) · 风暴 \(s.maliStorms) · 缓存跳过 \(s.maliSeedSkips)",
+            level: (s.maliStorms == 0 && s.maliTpc == 1) ? .ok : .warn
+        ))
+
+        // 3. VC9000D VDEC
+        let vdecState = s.vdecHwOn ? "运行中 (\(s.vdecClkMhz)MHz)" : "3s空闲自动下电 (0MHz · 已休眠\(s.vdecPoffCount)次)"
+        items.append(SubsystemItem(
+            icon: "film.fill",
+            title: "VC9000D 4K 10-bit 视频硬解",
+            summary: s.vdecReady ? "VideoToolbox 原生硬解 · \(vdecState)" : "未就绪",
+            detail: "累计硬解 \(s.vdecOkFrames) 帧 · 错误 \(s.vdecErrFrames)",
+            level: (s.vdecReady && s.vdecErrFrames == 0) ? .ok : (s.vdecReady ? .warn : .fail)
+        ))
+
+        // 4. XRING O1 10-Core AMP
+        let tierName = s.dvfsTier == 0 ? "Tier 0 冷静" : (s.dvfsTier == 2 ? "Tier 2 满血" : "Tier 1 均衡")
+        items.append(SubsystemItem(
+            icon: "bolt.horizontal.circle.fill",
+            title: "玄戒 O1 10核 AMP 调度 & DDR",
+            summary: "\(tierName) · X925 \(s.cpuMhz[3])MHz · LPDDR5T \(s.ddrMbps)",
+            detail: "调度器 \(s.schedName) (\(s.perfLevels)集群) · 负载 \(String(format: "%.2f / %.2f", s.loadAvg.0, s.loadAvg.1))",
+            level: s.perfLevels >= 3 ? .ok : .warn
+        ))
+
+        // 5. Battery & 120W Fast Charge
+        let pwrSign = s.battWatts >= 0 ? "+" : ""
+        let chgStr = s.battCharging ? "充电中" : (s.battExtConnected ? "已接电源" : "电池供电")
+        items.append(SubsystemItem(
+            icon: s.battCharging ? "battery.100.bolt" : "battery.75",
+            title: "电源与 120W 电荷泵快充",
+            summary: "\(s.battSoc)% (\(chgStr)) · \(pwrSign)\(String(format: "%.1fW", s.battWatts)) · \(String(format: "%.1f°C", s.battTempC))",
+            detail: String(format: "%.2fV / %+d mA · 2S bq27z561 + SC8577", Double(s.battMv)/1000.0, s.battMa),
+            level: (s.battTempC < 41.0 && s.battSoc > 0) ? .ok : .warn
+        ))
+
+        // 6. Touch
+        items.append(SubsystemItem(
+            icon: "hand.tap.fill",
+            title: "Goodix 7997F 多点触控",
+            summary: s.touchClkKhz > 0 ? "SPI \(s.touchClkKhz / 1000).\( (s.touchClkKhz % 1000)/100 ) MHz 全帧模式" : "触控通道在线",
+            detail: "10 点电容触控 + 手势 · 触摸瞬时 DVFS 唤醒已接通",
+            level: .ok
+        ))
+
+        // 7. Wi-Fi 7
+        items.append(SubsystemItem(
+            icon: "wifi",
+            title: "Wi-Fi 7 (MT6639 PCIe)",
+            summary: s.wifiIp != nil ? "已连接 · IP \(s.wifiIp!)" : "未连接局域网",
+            detail: String(format: "实时 ↓ %.1f KB/s  ↑ %.1f KB/s", s.netRxKBps, s.netTxKBps),
+            level: s.wifiIp != nil ? .ok : .warn
+        ))
+
+        // 8. 8-Speaker Audio
+        items.append(SubsystemItem(
+            icon: "hifispeaker.2.fill",
+            title: "8 扬声器全景声系统",
+            summary: s.audioDevice,
+            detail: "CS35L41B ×4 + ADSP 原生 CoreAudio 通道",
+            level: s.audioDevice.contains("未检测") ? .warn : .ok
+        ))
+
+        // 9. Side Fingerprint
+        items.append(SubsystemItem(
+            icon: "touchid",
+            title: "侧边指纹 (Goodix + MiTEE)",
+            summary: s.fpDaemonAlive ? "已录入指纹模板 · 锁屏级联 HUD 已启用" : "未录入模板",
+            detail: "HUD 状态: \(s.fpHudState.isEmpty ? "就绪" : s.fpHudState) · SkyLight Level-400 置顶",
+            level: s.fpDaemonAlive ? .ok : .warn
+        ))
+
+        // 10. Focus Pen & SC9625 Dock
+        let dockAttached = s.stylusRaw.contains("dock=1") || s.stylusRaw.contains("attached=1")
+        let bleConnected = s.stylusRaw.contains("enc=1") || s.stylusRaw.contains("ble=1")
+        let penSummary = bleConnected ? "Focus Pen 蓝牙加密在线" : (dockAttached ? "笔已磁吸在顶部充电槽 (SC9625)" : "笔座待机 (SC9625 六重安全保护)")
+        items.append(SubsystemItem(
+            icon: "pencil.tip",
+            title: "小米焦点触控笔 & SC9625 磁吸座",
+            summary: penSummary,
+            detail: s.stylusRaw.isEmpty ? "6 颗霍尔磁吸监测 + BLE 压感/按键通道在线" : String(s.stylusRaw.prefix(72)),
+            level: (bleConnected || dockAttached) ? .ok : .warn
+        ))
+
+        // 11. USB-C / DisplayPort
+        let dpActive = s.dpRaw.contains("active=1")
+        let dpAtt = s.dpRaw.contains("att=1")
+        items.append(SubsystemItem(
+            icon: "cable.connector",
+            title: "USB-C / DisplayPort Alt-Mode",
+            summary: dpActive ? "外接显示器已输出" : (dpAtt ? "USB-C 外设/电源在线 (安全只读探针)" : "端口空闲 (DP 安全默认关闭)"),
+            detail: "SC6601A TCPC + HL5281 + PS5169 硬件总线安全受控",
+            level: .ok
+        ))
+
+        // 12. XRING O1 NPU (6-Core VIP9000 NanoQI MP6, 44 TOPS)
+        let npuReady = s.npuRaw.contains("stg=6") || s.npuRaw.contains("stg=3")
+        let npuPwr = s.npuRaw.contains("pwr=0x1")
+        let npuMatch = s.npuRaw.contains("match=1")
+        let npuSummary: String
+        if npuPwr && npuMatch {
+            npuSummary = "6 核 VIP9000 NanoQI MP6 已上电 · SMMUv3 校验通过"
+        } else if npuReady {
+            npuSummary = "6 核 VIP9000 NanoQI MP6 (44 TOPS) 就绪 · 低功耗待机"
+        } else {
+            npuSummary = "NPU 驱动初始化中"
+        }
+        items.append(SubsystemItem(
+            icon: "brain.head.profile",
+            title: "玄戒 O1 NPU (VIP9000 MP6 · 44 TOPS)",
+            summary: npuSummary,
+            detail: "5 档 OPP (177~1200 MHz) · 10 MB VIP-SRAM + 252 KB OCM · PRJ-060 隔离",
+            level: npuReady ? .ok : .warn
+        ))
+
+        // 13. Memory & Uptime
+        items.append(SubsystemItem(
+            icon: "memorychip.fill",
+            title: "统一内存与系统稳定性",
+            summary: String(format: "已用 %.1f / %.0f GB (%.0f%%) · 已运行 %@", s.memUsedGB, s.memTotalGB, s.memPct, s.uptimeStr),
+            detail: "macOS 27.3 (26C5035r) · Mali TILER_OOM 动态扩容 · UFS 持久化数据卷",
+            level: s.memPct < 88.0 ? .ok : .warn
+        ))
+
+        return items
+    }
+}
+
+// MARK: - Rolling Sparkline Chart View
+
+private final class SparklineView: NSView {
+    private var samples: [Double] = []
+    private let maxSamples = 60
+    var strokeColor: NSColor = .systemBlue
+    var titleText: String = ""
+    var valueText: String = "--"
+    var fixedMin: Double?
+    var fixedMax: Double?
+
+    func push(_ value: Double, label: String) {
+        samples.append(value)
+        if samples.count > maxSamples { samples.removeFirst(samples.count - maxSamples) }
+        valueText = label
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        let b = bounds
+        let bg = NSBezierPath(roundedRect: b, xRadius: 12, yRadius: 12)
+        NSColor.controlBackgroundColor.withAlphaComponent(0.65).setFill()
+        bg.fill()
+        NSColor.separatorColor.withAlphaComponent(0.35).setStroke()
+        bg.lineWidth = 1
+        bg.stroke()
+
+        let titleAttr: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
+            .foregroundColor: NSColor.secondaryLabelColor
+        ]
+        let valAttr: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 15, weight: .bold),
+            .foregroundColor: NSColor.labelColor
+        ]
+        titleText.draw(at: NSPoint(x: 12, y: b.height - 24), withAttributes: titleAttr)
+        let vSz = valueText.size(withAttributes: valAttr)
+        valueText.draw(at: NSPoint(x: b.width - vSz.width - 12, y: b.height - 26), withAttributes: valAttr)
+
+        guard samples.count >= 2 else { return }
+        let chartRect = NSRect(x: 10, y: 10, width: b.width - 20, height: b.height - 42)
+        let lo = fixedMin ?? (samples.min() ?? 0)
+        var hi = fixedMax ?? (samples.max() ?? 1)
+        if hi - lo < 0.001 { hi = lo + 1.0 }
+
+        let linePath = NSBezierPath()
+        let fillPath = NSBezierPath()
+        for (i, v) in samples.enumerated() {
+            let x = chartRect.minX + chartRect.width * CGFloat(i) / CGFloat(max(1, samples.count - 1))
+            let norm = max(0.0, min(1.0, (v - lo) / (hi - lo)))
+            let y = chartRect.minY + chartRect.height * CGFloat(norm)
+            let pt = NSPoint(x: x, y: y)
+            if i == 0 {
+                linePath.move(to: pt)
+                fillPath.move(to: NSPoint(x: x, y: chartRect.minY))
+                fillPath.line(to: pt)
+            } else {
+                linePath.line(to: pt)
+                fillPath.line(to: pt)
+            }
+            if i == samples.count - 1 {
+                fillPath.line(to: NSPoint(x: x, y: chartRect.minY))
+                fillPath.close()
+            }
+        }
+        strokeColor.withAlphaComponent(0.18).setFill()
+        fillPath.fill()
+        strokeColor.setStroke()
+        linePath.lineWidth = 2.0
+        linePath.lineJoinStyle = .round
+        linePath.stroke()
+    }
+}
+
+// MARK: - Live Metal 120Hz Stress & Benchmark View
+
+private final class MetalBenchCanvasView: NSView {
+    private let metalLayer = CAMetalLayer()
+    private var device: MTLDevice?
+    private var queue: MTLCommandQueue?
+    private var pso: MTLRenderPipelineState?
+    private var displayLink: CADisplayLink?
+    private var running = false
+    private var phase: Float = 0
+    private var frameCount = 0
+    private var lastReportT = CFAbsoluteTimeGetCurrent()
+    private var lastFrameT = CFAbsoluteTimeGetCurrent()
+    private var frameDts: [Double] = []
+    var onFpsUpdate: ((Double, Double, Double) -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer = metalLayer
+        setupMetal()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func setupMetal() {
+        guard let dev = MTLCreateSystemDefaultDevice() else { return }
+        device = dev
+        queue = dev.makeCommandQueue()
+        metalLayer.device = dev
+        metalLayer.pixelFormat = .bgra8Unorm
+        metalLayer.framebufferOnly = true
+        metalLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
+
+        let src = """
+        #include <metal_stdlib>
+        using namespace metal;
+        struct VOut { float4 pos [[position]]; float2 uv; };
+        vertex VOut v_main(uint vid [[vertex_id]]) {
+            float2 p[3] = { float2(-1,-1), float2(3,-1), float2(-1,3) };
+            VOut o; o.pos = float4(p[vid], 0, 1); o.uv = p[vid]*0.5 + 0.5; return o;
+        }
+        fragment float4 f_main(VOut in [[stage_in]], constant float &t [[buffer(0)]]) {
+            float2 p = in.uv * 2.0 - 1.0;
+            float r = length(p);
+            float a = atan2(p.y, p.x);
+            float w1 = sin(r * 14.0 - t * 4.5 + sin(a * 5.0 + t));
+            float w2 = cos(p.x * 7.0 + t * 2.2) * sin(p.y * 7.0 - t * 1.8);
+            float3 col = float3(
+                0.35 + 0.45 * sin(w1 + t * 0.7),
+                0.42 + 0.40 * sin(w2 + 2.1 + t * 0.5),
+                0.68 + 0.30 * cos(w1 - w2 + 4.0)
+            );
+            col *= smoothstep(1.35, 0.15, r) * 0.85 + 0.25;
+            return float4(col, 1.0);
+        }
+        """
+        if let lib = try? dev.makeLibrary(source: src, options: nil) {
+            let pd = MTLRenderPipelineDescriptor()
+            pd.vertexFunction = lib.makeFunction(name: "v_main")
+            pd.fragmentFunction = lib.makeFunction(name: "f_main")
+            pd.colorAttachments[0].pixelFormat = .bgra8Unorm
+            pso = try? dev.makeRenderPipelineState(descriptor: pd)
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        let scale = window?.backingScaleFactor ?? 2.0
+        metalLayer.contentsScale = scale
+        metalLayer.drawableSize = CGSize(width: max(1, bounds.width * scale), height: max(1, bounds.height * scale))
+    }
+
+    func start() {
+        guard !running, let win = window else { return }
+        running = true
+        frameCount = 0
+        frameDts.removeAll()
+        lastReportT = CFAbsoluteTimeGetCurrent()
+        lastFrameT = lastReportT
+        let dl = win.displayLink(target: self, selector: #selector(renderFrame(_:)))
+        dl.add(to: .main, forMode: .common)
+        displayLink = dl
+    }
+
+    func stop() {
+        running = false
+        displayLink?.invalidate()
+        displayLink = nil
+    }
+
+    @objc private func renderFrame(_ dl: CADisplayLink) {
+        guard running, let q = queue, let pso = pso, let drw = metalLayer.nextDrawable() else { return }
+        let now = CFAbsoluteTimeGetCurrent()
+        let dt = (now - lastFrameT) * 1000.0
+        lastFrameT = now
+        if dt > 0.5 && dt < 500.0 { frameDts.append(dt) }
+        phase += 0.016
+
+        let cb = q.makeCommandBuffer()!
+        let rpd = MTLRenderPassDescriptor()
+        rpd.colorAttachments[0].texture = drw.texture
+        rpd.colorAttachments[0].loadAction = .dontCare
+        rpd.colorAttachments[0].storeAction = .store
+        let enc = cb.makeRenderCommandEncoder(descriptor: rpd)!
+        enc.setRenderPipelineState(pso)
+        var tVal = phase
+        enc.setFragmentBytes(&tVal, length: MemoryLayout<Float>.size, index: 0)
+        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        enc.endEncoding()
+        cb.present(drw)
+        cb.commit()
+
+        frameCount += 1
+        let elapsed = now - lastReportT
+        if elapsed >= 0.5 {
+            let fps = Double(frameCount) / elapsed
+            let sorted = frameDts.sorted()
+            let avg = sorted.isEmpty ? 0 : sorted.reduce(0, +) / Double(sorted.count)
+            let p95 = sorted.isEmpty ? 0 : sorted[Int(Double(sorted.count - 1) * 0.95)]
+            onFpsUpdate?(fps, avg, p95)
+            frameCount = 0
+            frameDts.removeAll()
+            lastReportT = now
+        }
+    }
+}
+
+// MARK: - Main Dashboard Window Controller
+
+private final class DashboardWindowController: NSWindowController, NSWindowDelegate {
+    private let tabView = NSTabView()
+    // Tab 1: Overview cards
+    private let bannerTitle = NSTextField(labelWithString: "Xiaomi Pad 7 Ultra · 玄戒 O1 (XRING O1)")
+    private let bannerSub = NSTextField(labelWithString: "正在读取硬件遥测…")
+    private let cardsContainer = NSView()
+    private var cardViews: [(NSImageView, NSTextField, NSTextField, NSTextField, NSTextField, NSView)] = []
+    // Tab 2: Live telemetry charts
+    private let chartPower = SparklineView()
+    private let chartTemp = SparklineView()
+    private let chartGpu = SparklineView()
+    private let chartMem = SparklineView()
+    private let telemetryText = NSTextField(wrappingLabelWithString: "")
+    // Tab 3: Benchmarks & Controls
+    private let metalCanvas = MetalBenchCanvasView(frame: NSRect(x: 0, y: 0, width: 760, height: 220))
+    private let benchFpsLabel = NSTextField(labelWithString: "点击「开始 120Hz Metal 实测」检验 GPU 实时帧率与稳态抖动")
+    private let benchResultBox = NSTextField(wrappingLabelWithString: "就绪：可运行 3200×2136 全屏液态玻璃模糊跑分、X925 单核/多核跑分、或导出完整诊断报告。")
+    private let metalToggleBtn = NSButton(title: "开始 120Hz Metal 实测", target: nil, action: nil)
+    private var metalRunning = false
+    // Tab 4: Embedded Focus Pen & Dock Controls
+    private let penStatusLabel = NSTextField(labelWithString: "正在初始化焦点笔控制器…")
+    private let penDockLabel = NSTextField(wrappingLabelWithString: "SC9625 磁吸笔座：读取中…")
+    private let penGoodixLabel = NSTextField(wrappingLabelWithString: "Goodix 7997F & BLE：读取中…")
+    private let penLogView = NSTextView()
+    private var latestSnap = TelemetrySnapshot()
+
+    weak var penController: FocusPenController?
+    var onExportReport: (() -> Void)?
+    var onToggleKeepAwake: (() -> Void)?
+    var isKeepAwakeOn: (() -> Bool)?
+
+    init() {
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 880, height: 660),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = "Pad 7 Ultra 硬件助手 (JinghuStatus)"
+        win.minSize = NSSize(width: 820, height: 600)
+        win.center()
+        win.isReleasedWhenClosed = false
+        super.init(window: win)
+        win.delegate = self
+        buildUI()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func buildUI() {
+        guard let root = window?.contentView else { return }
+        root.wantsLayer = true
+
+        // Top Header Banner
+        let header = NSVisualEffectView(frame: NSRect(x: 16, y: 586, width: 848, height: 60))
+        header.autoresizingMask = [.width, .minYMargin]
+        header.material = .headerView
+        header.blendingMode = .withinWindow
+        header.wantsLayer = true
+        header.layer?.cornerRadius = 14
+        header.layer?.masksToBounds = true
+        header.layer?.borderWidth = 1
+        header.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
+
+        let chipIcon = NSImageView(frame: NSRect(x: 16, y: 12, width: 36, height: 36))
+        chipIcon.image = NSImage(systemSymbolName: "ipad.landscape", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 28, weight: .medium))
+        chipIcon.contentTintColor = .controlAccentColor
+        header.addSubview(chipIcon)
+
+        bannerTitle.frame = NSRect(x: 62, y: 31, width: 580, height: 22)
+        bannerTitle.font = NSFont.systemFont(ofSize: 16, weight: .bold)
+        header.addSubview(bannerTitle)
+
+        bannerSub.frame = NSRect(x: 62, y: 10, width: 620, height: 18)
+        bannerSub.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        bannerSub.textColor = .secondaryLabelColor
+        header.addSubview(bannerSub)
+
+        let exportBtn = NSButton(title: "导出诊断报告", target: self, action: #selector(handleExport))
+        exportBtn.bezelStyle = .rounded
+        exportBtn.frame = NSRect(x: 724, y: 14, width: 110, height: 32)
+        exportBtn.autoresizingMask = [.minXMargin]
+        header.addSubview(exportBtn)
+
+        root.addSubview(header)
+
+        // Tabs
+        tabView.frame = NSRect(x: 16, y: 14, width: 848, height: 562)
+        tabView.autoresizingMask = [.width, .height]
+
+        let t1 = NSTabViewItem(identifier: "overview")
+        t1.label = "硬件体检 (12项)"
+        t1.view = buildOverviewTab()
+        tabView.addTabViewItem(t1)
+
+        let t2 = NSTabViewItem(identifier: "telemetry")
+        t2.label = "实时性能与温控"
+        t2.view = buildTelemetryTab()
+        tabView.addTabViewItem(t2)
+
+        let t3 = NSTabViewItem(identifier: "bench")
+        t3.label = "GPU / CPU 一键实测"
+        t3.view = buildBenchTab()
+        tabView.addTabViewItem(t3)
+
+        let t4 = NSTabViewItem(identifier: "pen")
+        t4.label = "焦点笔 & 磁吸笔座"
+        t4.view = buildPenTab()
+        tabView.addTabViewItem(t4)
+
+        root.addSubview(tabView)
+    }
+
+    private func buildPenTab() -> NSView {
+        let v = NSView(frame: NSRect(x: 0, y: 0, width: 820, height: 510))
+
+        let title = NSTextField(labelWithString: "小米焦点触控笔 (Focus Pen M80P / P81C) 与 SC9625 磁吸充电控制")
+        title.font = .boldSystemFont(ofSize: 15)
+        title.frame = NSRect(x: 16, y: 472, width: 780, height: 24)
+        v.addSubview(title)
+
+        let hint = NSTextField(labelWithString: "已内置到本菜单栏工具中（无需单独运行 Focus Pen 窗口）；若搜不到笔，磁吸顶部笔座 2 秒再取下即可唤醒。")
+        hint.font = .systemFont(ofSize: 12)
+        hint.textColor = .secondaryLabelColor
+        hint.frame = NSRect(x: 16, y: 448, width: 788, height: 18)
+        v.addSubview(hint)
+
+        penStatusLabel.font = .systemFont(ofSize: 13.5, weight: .semibold)
+        penStatusLabel.frame = NSRect(x: 16, y: 416, width: 788, height: 22)
+        v.addSubview(penStatusLabel)
+
+        let btns: [(String, Selector)] = [
+            ("一键连接笔", #selector(penConnect)),
+            ("重新扫描", #selector(penRescan)),
+            ("安全配对(1812)", #selector(penForcePair)),
+            ("断开连接", #selector(penDisconnect)),
+            ("磁吸唤醒(8s)", #selector(penDockWake)),
+            ("磁吸充电", #selector(penDockCharge)),
+            ("停止充电", #selector(penDockStop))
+        ]
+        var bx: CGFloat = 16
+        for (label, sel) in btns {
+            let b = NSButton(title: label, target: self, action: sel)
+            b.bezelStyle = .rounded
+            b.sizeToFit()
+            let w = max(92, b.frame.width + 12)
+            b.frame = NSRect(x: bx, y: 372, width: w, height: 32)
+            v.addSubview(b)
+            bx += w + 8
+        }
+
+        let diagBox = NSView(frame: NSRect(x: 16, y: 206, width: 788, height: 152))
+        diagBox.wantsLayer = true
+        diagBox.layer?.cornerRadius = 12
+        diagBox.layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.65).cgColor
+        diagBox.layer?.borderWidth = 1
+        diagBox.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
+
+        penDockLabel.frame = NSRect(x: 14, y: 84, width: 760, height: 58)
+        penDockLabel.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
+        diagBox.addSubview(penDockLabel)
+
+        penGoodixLabel.frame = NSRect(x: 14, y: 12, width: 760, height: 66)
+        penGoodixLabel.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
+        penGoodixLabel.textColor = .secondaryLabelColor
+        diagBox.addSubview(penGoodixLabel)
+        v.addSubview(diagBox)
+
+        penLogView.isEditable = false
+        penLogView.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        let scroll = NSScrollView(frame: NSRect(x: 16, y: 16, width: 788, height: 176))
+        scroll.documentView = penLogView
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+        v.addSubview(scroll)
+        return v
+    }
+
+    func selectPenTab() { tabView.selectTabViewItem(withIdentifier: "pen") }
+
+    func refreshPenUI() {
+        if let pc = penController {
+            penStatusLabel.stringValue = pc.statusText
+            penLogView.string = pc.logLines.joined(separator: "\n")
+            penLogView.scrollToEndOfDocument(nil)
+        }
+        penDockLabel.stringValue = readSysctlString("kern.jinghu_dock_status") ?? "SC9625 磁吸笔座：未检测到"
+        let sty = readSysctlString("kern.jinghu_stylus_status") ?? ""
+        let lines = sty.split(separator: "\n").prefix(4).joined(separator: "\n")
+        penGoodixLabel.stringValue = lines.isEmpty ? "Goodix 7997F：未检测到" : lines
+    }
+
+    @objc private func penConnect()    { penController?.connectKnownPen(auto: false) }
+    @objc private func penRescan()     { penController?.rescan() }
+    @objc private func penForcePair()  { penController?.forcePair() }
+    @objc private func penDisconnect() { penController?.disconnect() }
+    @objc private func penDockWake()   { penController?.setDockTxMode(1, desc: "8秒唤醒脉冲"); refreshPenUI() }
+    @objc private func penDockCharge() { penController?.setDockTxMode(2, desc: "安全磁吸充电"); refreshPenUI() }
+    @objc private func penDockStop()   { penController?.setDockTxMode(0, desc: "停止无线发射"); refreshPenUI() }
+
+    private func buildOverviewTab() -> NSView {
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 820, height: 510))
+        scroll.hasVerticalScroller = true
+        scroll.drawsBackground = false
+        cardsContainer.frame = NSRect(x: 0, y: 0, width: 800, height: 540)
+        scroll.documentView = cardsContainer
+        return scroll
+    }
+
+    private func buildTelemetryTab() -> NSView {
+        let v = NSView(frame: NSRect(x: 0, y: 0, width: 820, height: 510))
+        let w: CGFloat = 392, h: CGFloat = 148
+        chartPower.frame = NSRect(x: 10, y: 350, width: w, height: h)
+        chartPower.titleText = "实时充放电功率 (W)"
+        chartPower.strokeColor = .systemGreen
+        chartTemp.frame = NSRect(x: 414, y: 350, width: w, height: h)
+        chartTemp.titleText = "电池与机身温度 (°C)"
+        chartTemp.strokeColor = .systemOrange
+        chartTemp.fixedMin = 20; chartTemp.fixedMax = 48
+
+        chartGpu.frame = NSRect(x: 10, y: 190, width: w, height: h)
+        chartGpu.titleText = "Immortalis-G925 GPU 频率 (MHz)"
+        chartGpu.strokeColor = .systemBlue
+        chartGpu.fixedMin = 0; chartGpu.fixedMax = 1300
+
+        chartMem.frame = NSRect(x: 414, y: 190, width: w, height: h)
+        chartMem.titleText = "统一内存占用 (%)"
+        chartMem.strokeColor = .systemPurple
+        chartMem.fixedMin = 0; chartMem.fixedMax = 100
+
+        v.addSubview(chartPower)
+        v.addSubview(chartTemp)
+        v.addSubview(chartGpu)
+        v.addSubview(chartMem)
+
+        let box = NSView(frame: NSRect(x: 10, y: 16, width: 796, height: 160))
+        box.wantsLayer = true
+        box.layer?.cornerRadius = 12
+        box.layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.65).cgColor
+        box.layer?.borderWidth = 1
+        box.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
+
+        telemetryText.frame = NSRect(x: 14, y: 10, width: 768, height: 140)
+        telemetryText.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+        telemetryText.textColor = .labelColor
+        box.addSubview(telemetryText)
+        v.addSubview(box)
+        return v
+    }
+
+    private func buildBenchTab() -> NSView {
+        let v = NSView(frame: NSRect(x: 0, y: 0, width: 820, height: 510))
+
+        metalCanvas.frame = NSRect(x: 14, y: 248, width: 792, height: 248)
+        metalCanvas.wantsLayer = true
+        metalCanvas.layer?.cornerRadius = 12
+        metalCanvas.layer?.masksToBounds = true
+        metalCanvas.layer?.borderWidth = 1
+        metalCanvas.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.4).cgColor
+        metalCanvas.onFpsUpdate = { [weak self] fps, avg, p95 in
+            self?.benchFpsLabel.stringValue = String(format: "实时 Metal 渲染: %.1f FPS  |  帧耗时 avg %.2f ms  |  P95 %.2f ms", fps, avg, p95)
+        }
+        v.addSubview(metalCanvas)
+
+        benchFpsLabel.frame = NSRect(x: 16, y: 214, width: 788, height: 24)
+        benchFpsLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 13.5, weight: .semibold)
+        v.addSubview(benchFpsLabel)
+
+        metalToggleBtn.target = self
+        metalToggleBtn.action = #selector(toggleMetalBench)
+        metalToggleBtn.bezelStyle = .rounded
+        metalToggleBtn.frame = NSRect(x: 14, y: 168, width: 190, height: 34)
+        v.addSubview(metalToggleBtn)
+
+        let blurBtn = NSButton(title: "3200×2136 液态玻璃模糊跑分", target: self, action: #selector(runGpuBlurBench))
+        blurBtn.bezelStyle = .rounded
+        blurBtn.frame = NSRect(x: 216, y: 168, width: 220, height: 34)
+        v.addSubview(blurBtn)
+
+        let cpuBtn = NSButton(title: "X925 单核/多核 CPU 跑分", target: self, action: #selector(runCpuBench))
+        cpuBtn.bezelStyle = .rounded
+        cpuBtn.frame = NSRect(x: 448, y: 168, width: 190, height: 34)
+        v.addSubview(cpuBtn)
+
+        let awakeBtn = NSButton(title: "切换防休眠", target: self, action: #selector(handleKeepAwake))
+        awakeBtn.bezelStyle = .rounded
+        awakeBtn.frame = NSRect(x: 650, y: 168, width: 156, height: 34)
+        v.addSubview(awakeBtn)
+
+        let resBox = NSView(frame: NSRect(x: 14, y: 18, width: 792, height: 136))
+        resBox.wantsLayer = true
+        resBox.layer?.cornerRadius = 12
+        resBox.layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.65).cgColor
+        resBox.layer?.borderWidth = 1
+        resBox.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
+        benchResultBox.frame = NSRect(x: 14, y: 12, width: 764, height: 112)
+        benchResultBox.font = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
+        resBox.addSubview(benchResultBox)
+        v.addSubview(resBox)
+        return v
+    }
+
+    func update(snapshot s: TelemetrySnapshot, checks: [SubsystemItem]) {
+        latestSnap = s
+        let pwrStr = String(format: "%+.1fW", s.battWatts)
+        bannerSub.stringValue = "macOS 27.3 (arm64e) · \(s.dispPxW)×\(s.dispPxH)@\(Int(round(s.dispHz)))Hz · GPU \(s.gpuMhz)MHz · \(s.battSoc)% (\(pwrStr), \(String(format: "%.1f°C", s.battTempC))) · 运行 \(s.uptimeStr)"
+
+        // Build or update 2-column subsystem cards
+        let cols = 2
+        let cardW: CGFloat = 386
+        let cardH: CGFloat = 78
+        let gap: CGFloat = 12
+        let rows = (checks.count + cols - 1) / cols
+        let totalH = max(510, CGFloat(rows) * (cardH + gap) + 20)
+        cardsContainer.frame = NSRect(x: 0, y: 0, width: 804, height: totalH)
+
+        if cardViews.count != checks.count {
+            cardsContainer.subviews.forEach { $0.removeFromSuperview() }
+            cardViews.removeAll()
+            for idx in 0..<checks.count {
+                let col = idx % cols
+                let row = idx / cols
+                let x = 10 + CGFloat(col) * (cardW + gap)
+                let y = totalH - 12 - CGFloat(row + 1) * cardH - CGFloat(row) * gap
+
+                let card = NSView(frame: NSRect(x: x, y: y, width: cardW, height: cardH))
+                card.wantsLayer = true
+                card.layer?.cornerRadius = 12
+                card.layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.7).cgColor
+                card.layer?.borderWidth = 1
+                card.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.32).cgColor
+
+                let ic = NSImageView(frame: NSRect(x: 12, y: 26, width: 24, height: 24))
+                let title = NSTextField(labelWithString: "")
+                title.frame = NSRect(x: 44, y: 50, width: 274, height: 18)
+                title.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+                title.lineBreakMode = .byTruncatingTail
+
+                let badge = NSTextField(labelWithString: "")
+                badge.frame = NSRect(x: cardW - 58, y: 50, width: 46, height: 18)
+                badge.alignment = .center
+                badge.font = NSFont.systemFont(ofSize: 11, weight: .bold)
+                badge.wantsLayer = true
+                badge.layer?.cornerRadius = 6
+                badge.layer?.masksToBounds = true
+
+                let sum = NSTextField(labelWithString: "")
+                sum.frame = NSRect(x: 44, y: 29, width: cardW - 54, height: 17)
+                sum.font = NSFont.monospacedDigitSystemFont(ofSize: 11.8, weight: .medium)
+                sum.textColor = .labelColor
+                sum.lineBreakMode = .byTruncatingTail
+
+                let det = NSTextField(labelWithString: "")
+                det.frame = NSRect(x: 44, y: 9, width: cardW - 54, height: 16)
+                det.font = NSFont.monospacedDigitSystemFont(ofSize: 10.8, weight: .regular)
+                det.textColor = .secondaryLabelColor
+                det.lineBreakMode = .byTruncatingTail
+
+                card.addSubview(ic); card.addSubview(title); card.addSubview(badge); card.addSubview(sum); card.addSubview(det)
+                cardsContainer.addSubview(card)
+                cardViews.append((ic, title, sum, det, badge, card))
+            }
+        }
+
+        for (i, item) in checks.enumerated() {
+            let (ic, title, sum, det, badge, _) = cardViews[i]
+            ic.image = NSImage(systemSymbolName: item.icon, accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 18, weight: .medium))
+            ic.contentTintColor = item.level.color
+            title.stringValue = item.title
+            sum.stringValue = item.summary
+            det.stringValue = item.detail
+            badge.stringValue = item.level.badge
+            badge.textColor = item.level.color
+            badge.layer?.backgroundColor = item.level.color.withAlphaComponent(0.16).cgColor
+        }
+
+        // Update sparklines
+        chartPower.push(s.battWatts, label: String(format: "%+.1f W", s.battWatts))
+        chartTemp.push(s.battTempC, label: String(format: "%.1f °C", s.battTempC))
+        chartGpu.push(Double(s.gpuMhz), label: "\(s.gpuMhz) MHz (T\(s.dvfsTier))")
+        chartMem.push(s.memPct, label: String(format: "%.1f / %.0f GB", s.memUsedGB, s.memTotalGB))
+
+        telemetryText.stringValue = """
+        SoC 集群频率 : A520 \(s.cpuMhz[0]) MHz | A725L \(s.cpuMhz[1]) MHz | A725H \(s.cpuMhz[2]) MHz | X925 \(s.cpuMhz[3]) MHz  (DVFS Tier \(s.dvfsTier))
+        GPU & 内存   : Immortalis-G925 @ \(s.gpuMhz) MHz | LPDDR5T @ \(s.ddrMbps) MT/s | Mali Drain Cap = \(s.maliDrainUs) µs
+        显示与硬解   : DPU RCH9 TBU 翻帧 \(s.tbuFlips) (故障 \(s.tbuFaults)) | VC9000D 硬解 \(s.vdecOkFrames) 帧 (\(s.vdecHwOn ? "上电 \(s.vdecClkMhz)MHz" : "自动休眠 0MHz"))
+        电池与快充   : \(s.battSoc)% | \(String(format: "%.3f", Double(s.battMv)/1000.0)) V | \(s.battMa >= 0 ? "+" : "")\(s.battMa) mA | \(String(format: "%+.2f", s.battWatts)) W | 电池温度 \(String(format: "%.1f", s.battTempC)) °C
+        网络与负载   : IP \(s.wifiIp ?? "未连接") | ↓ \(String(format: "%.1f", s.netRxKBps)) KB/s  ↑ \(String(format: "%.1f", s.netTxKBps)) KB/s | Load \(String(format: "%.2f %.2f %.2f", s.loadAvg.0, s.loadAvg.1, s.loadAvg.2))
+        """
+        refreshPenUI()
+    }
+
+    @objc private func handleExport() { onExportReport?() }
+    @objc private func handleKeepAwake() { onToggleKeepAwake?() }
+
+    @objc private func toggleMetalBench() {
+        metalRunning.toggle()
+        if metalRunning {
+            metalToggleBtn.title = "停止 Metal 实测"
+            metalCanvas.start()
+        } else {
+            metalToggleBtn.title = "开始 120Hz Metal 实测"
+            metalCanvas.stop()
+        }
+    }
+
+    @objc private func runGpuBlurBench() {
+        benchResultBox.stringValue = "正在运行 3200×2136 全屏 5×5 Liquid Glass 模糊压测 (30 遍)…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            let msg = Self.executeGpuBlurBench()
+            DispatchQueue.main.async { self.benchResultBox.stringValue = msg }
+        }
+    }
+
+    @objc private func runCpuBench() {
+        benchResultBox.stringValue = "正在运行玄戒 O1 X925 单核 + 10核 AMP 多核计算跑分…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            var acc: UInt64 = 0
+            for i in 1...15_000_000 { acc &+= UInt64(i) &* 2654435761 }
+            let singleMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+
+            let t1 = CFAbsoluteTimeGetCurrent()
+            let group = DispatchGroup()
+            var partials = [UInt64](repeating: 0, count: 10)
+            for core in 0..<10 {
+                group.enter()
+                DispatchQueue.global(qos: .userInteractive).async {
+                    var s: UInt64 = 0
+                    for i in 1...15_000_000 { s &+= UInt64(i &+ core) &* 2654435761 }
+                    partials[core] = s
+                    group.leave()
+                }
+            }
+            group.wait()
+            let multiMs = (CFAbsoluteTimeGetCurrent() - t1) * 1000.0
+            let speedup = (singleMs * 10.0) / max(1.0, multiMs)
+            let checksum = acc ^ partials.reduce(0, ^)
+            let res = String(format: """
+            ✅ 玄戒 O1 10核 AMP CPU 跑分完成 (校验 0x%llx)
+            • X925 单核耗时 : %.1f ms  (Edge 调度优先落 Super 核)
+            • 10核并行耗时  : %.1f ms  (等效多核加速比 %.2f×)
+            """, checksum, singleMs, multiMs, speedup)
+            DispatchQueue.main.async { self.benchResultBox.stringValue = res }
+        }
+    }
+
+    private static func executeGpuBlurBench() -> String {
+        guard let dev = MTLCreateSystemDefaultDevice(), let q = dev.makeCommandQueue() else {
+            return "❌ 无法创建 Metal 设备"
+        }
+        let src = """
+        #include <metal_stdlib>
+        using namespace metal;
+        struct VOut { float4 pos [[position]]; float2 uv; };
+        vertex VOut vmain(uint vid [[vertex_id]]) {
+            float2 p[3] = { float2(-1,-1), float2(3,-1), float2(-1,3) };
+            VOut o; o.pos = float4(p[vid], 0, 1); o.uv = p[vid]*0.5 + 0.5; return o;
+        }
+        fragment half4 fblur(VOut in [[stage_in]], texture2d<half> tex [[texture(0)]], sampler s [[sampler(0)]]) {
+            float2 ts = 1.0 / float2(tex.get_width(), tex.get_height());
+            half4 acc = half4(0);
+            for (int dy = -2; dy <= 2; ++dy)
+                for (int dx = -2; dx <= 2; ++dx)
+                    acc += tex.sample(s, in.uv + float2(dx, dy) * ts * 2.0);
+            return acc * half(1.0 / 25.0);
+        }
+        """
+        guard let lib = try? dev.makeLibrary(source: src, options: nil) else { return "❌ Metal 着色器编译失败" }
+        let pd = MTLRenderPipelineDescriptor()
+        pd.vertexFunction = lib.makeFunction(name: "vmain")
+        pd.fragmentFunction = lib.makeFunction(name: "fblur")
+        pd.colorAttachments[0].pixelFormat = .bgra8Unorm
+        guard let pso = try? dev.makeRenderPipelineState(descriptor: pd) else { return "❌ PSO 创建失败" }
+        let sd = MTLSamplerDescriptor(); sd.minFilter = .linear; sd.magFilter = .linear
+        let samp = dev.makeSamplerState(descriptor: sd)!
+        let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 3200, height: 2136, mipmapped: false)
+        td.storageMode = .private; td.usage = [.shaderRead, .renderTarget]
+        guard let texA = dev.makeTexture(descriptor: td), let texB = dev.makeTexture(descriptor: td) else {
+            return "❌ 分配 3200×2136 纹理失败"
+        }
+        for _ in 0..<3 {
+            let cb = q.makeCommandBuffer()!
+            let rpd = MTLRenderPassDescriptor()
+            rpd.colorAttachments[0].texture = texB; rpd.colorAttachments[0].loadAction = .dontCare; rpd.colorAttachments[0].storeAction = .store
+            let enc = cb.makeRenderCommandEncoder(descriptor: rpd)!
+            enc.setRenderPipelineState(pso); enc.setFragmentTexture(texA, index: 0); enc.setFragmentSamplerState(samp, index: 0)
+            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3); enc.endEncoding()
+            cb.commit(); cb.waitUntilCompleted()
+        }
+        let n = 30
+        let t0 = CFAbsoluteTimeGetCurrent()
+        var prev: MTLCommandBuffer?
+        for i in 0..<n {
+            let cb = q.makeCommandBuffer()!
+            let rpd = MTLRenderPassDescriptor()
+            rpd.colorAttachments[0].texture = (i % 2 == 0) ? texB : texA
+            rpd.colorAttachments[0].loadAction = .dontCare; rpd.colorAttachments[0].storeAction = .store
+            let enc = cb.makeRenderCommandEncoder(descriptor: rpd)!
+            enc.setRenderPipelineState(pso)
+            enc.setFragmentTexture((i % 2 == 0) ? texA : texB, index: 0)
+            enc.setFragmentSamplerState(samp, index: 0)
+            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            enc.endEncoding()
+            cb.commit()
+            prev?.waitUntilCompleted()
+            prev = cb
+        }
+        prev?.waitUntilCompleted()
+        let dt = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+        let avg = dt / Double(n)
+        let fps = 1000.0 / max(0.01, avg)
+        return String(format: """
+        ✅ Immortalis-G925 MC16 全屏 3200×2136 25-tap 液态玻璃模糊跑分完成
+        • 设备名称 : %@ (显存工作集 %d MB)
+        • 30 遍总耗时 : %.1f ms  |  单遍平均 : %.2f ms  |  等效吞吐 : %.1f FPS
+        """, dev.name, Int(dev.recommendedMaxWorkingSetSize / (1024*1024)), dt, avg, fps)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if metalRunning {
+            metalRunning = false
+            metalToggleBtn.title = "开始 120Hz Metal 实测"
+            metalCanvas.stop()
+        }
+    }
+}
+
+// MARK: - App Delegate & Menu Bar Controller
+
+private final class JinghuStatusApp: NSObject, NSApplicationDelegate {
+    private let collector = TelemetryCollector()
+    private let penController = FocusPenController()
+    private var statusItem: NSStatusItem!
+    private var menu = NSMenu()
+    private var menuSummaryItem = NSMenuItem(title: "正在加载…", action: nil, keyEquivalent: "")
+    private var menuSocItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private var menuVdecItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private var menuPenItem = NSMenuItem(title: "焦点笔：待机", action: #selector(showPenDashboard), keyEquivalent: "p")
+    private var menuKeepAwakeItem: NSMenuItem!
+    private var dashboard: DashboardWindowController?
+    private var timer: Timer?
+    private var sleepAssertionId: IOPMAssertionID = 0
+    private var keepAwake = false
+    private var latestSnap = TelemetrySnapshot()
+
+    private var currentPollInterval: TimeInterval = 5.0
+    private var tickCount: Int = 0
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+        setupMenuBar()
+        penController.onStateChanged = { [weak self] in
+            guard let self = self else { return }
+            self.menuPenItem.title = "焦点笔：\(self.penController.statusText)"
+            if self.dashboard?.window?.isVisible == true {
+                self.dashboard?.refreshPenUI()
+            }
+        }
+        penController.startIfUnlocked()
+        let openDashboard = !CommandLine.arguments.contains("--menubar-only")
+        if openDashboard {
+            showDashboard()
+        }
+        refreshNow()
+        rescheduleTimer(interval: openDashboard ? 2.0 : 5.0)
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        penController.onSessionReady()
+    }
+
+    private func rescheduleTimer(interval: TimeInterval) {
+        if timer != nil && abs(currentPollInterval - interval) < 0.1 { return }
+        currentPollInterval = interval
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            self?.refreshNow()
+        }
+        timer?.tolerance = interval * 0.30
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag { showDashboard() }
+        return true
+    }
+
+    private func setupMenuBar() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem.button?.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        statusItem.button?.title = "O1 · --%"
+
+        let openItem = NSMenuItem(title: "打开 Pad 7 Ultra 硬件检测面板", action: #selector(showDashboard), keyEquivalent: "d")
+        openItem.target = self
+        menu.addItem(openItem)
+        menu.addItem(.separator())
+
+        menuSummaryItem.isEnabled = false
+        menuSocItem.isEnabled = false
+        menuVdecItem.isEnabled = false
+        menuPenItem.target = self
+        menu.addItem(menuSummaryItem)
+        menu.addItem(menuSocItem)
+        menu.addItem(menuVdecItem)
+        menu.addItem(menuPenItem)
+        menu.addItem(.separator())
+
+        menuKeepAwakeItem = NSMenuItem(title: "保持屏幕常亮 (防休眠)", action: #selector(toggleKeepAwake), keyEquivalent: "k")
+        menuKeepAwakeItem.target = self
+        menu.addItem(menuKeepAwakeItem)
+
+        let exportItem = NSMenuItem(title: "导出完整硬件诊断报告到桌面", action: #selector(exportReport), keyEquivalent: "e")
+        exportItem.target = self
+        menu.addItem(exportItem)
+        menu.addItem(.separator())
+
+        let quitItem = NSMenuItem(title: "退出 JinghuStatus", action: #selector(quitApp), keyEquivalent: "q")
+        quitItem.target = self
+        menu.addItem(quitItem)
+
+        statusItem.menu = menu
+    }
+
+    @objc private func showPenDashboard() {
+        showDashboard()
+        dashboard?.selectPenTab()
+        dashboard?.refreshPenUI()
+    }
+
+    @objc private func showDashboard() {
+        if dashboard == nil {
+            let d = DashboardWindowController()
+            d.penController = penController
+            d.onExportReport = { [weak self] in self?.exportReport() }
+            d.onToggleKeepAwake = { [weak self] in self?.toggleKeepAwake() }
+            d.isKeepAwakeOn = { [weak self] in self?.keepAwake ?? false }
+            dashboard = d
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        dashboard?.showWindow(nil)
+        dashboard?.window?.makeKeyAndOrderFront(nil)
+        rescheduleTimer(interval: 2.0)
+        let checks = collector.buildSubsystemChecks(latestSnap)
+        dashboard?.update(snapshot: latestSnap, checks: checks)
+    }
+
+    @objc private func toggleKeepAwake() {
+        if keepAwake {
+            if sleepAssertionId != 0 {
+                IOPMAssertionRelease(sleepAssertionId)
+                sleepAssertionId = 0
+            }
+            keepAwake = false
+        } else {
+            let rc = IOPMAssertionCreateWithName(
+                kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
+                IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                "JinghuStatus Keep Awake" as CFString,
+                &sleepAssertionId
+            )
+            keepAwake = (rc == kIOReturnSuccess)
+        }
+        menuKeepAwakeItem.state = keepAwake ? .on : .off
+    }
+
+    @objc private func exportReport() {
+        let s = latestSnap
+        let checks = collector.buildSubsystemChecks(s)
+        let df = DateFormatter(); df.dateFormat = "yyyyMMdd_HHmmss"
+        let fname = "JinghuDiag_\(df.string(from: Date())).txt"
+        let path = (NSHomeDirectory() as NSString).appendingPathComponent("Desktop/\(fname)")
+        var lines: [String] = []
+        lines.append("=== Xiaomi Pad 7 Ultra (jinghu / XRING O1) macOS 27.3 硬件诊断报告 ===")
+        lines.append("生成时间: \(Date())  |  已运行: \(s.uptimeStr)")
+        lines.append("屏幕: \(s.dispPxW)x\(s.dispPxH) (逻辑 \(s.dispLogW)x\(s.dispLogH)) @ \(String(format: "%.2f", s.dispHz)) Hz")
+        lines.append("DVFS Tier \(s.dvfsTier): CPU=\(s.cpuMhz) MHz  GPU=\(s.gpuMhz) MHz  DDR=\(s.ddrMbps) MT/s")
+        lines.append(String(format: "电池: %d%%  %.3fV  %+dmA  %+.2fW  %.1f°C  charging=%@", s.battSoc, Double(s.battMv)/1000.0, s.battMa, s.battWatts, s.battTempC, s.battCharging ? "YES" : "NO"))
+        lines.append("")
+        lines.append("--- 12 项硬件自检 ---")
+        for c in checks {
+            lines.append("[\(c.level.badge)] \(c.title): \(c.summary) | \(c.detail)")
+        }
+        lines.append("")
+        lines.append("--- 原始内核遥测 ---")
+        lines.append("jinghu-perf-diag: \(s.perfDiagRaw)")
+        lines.append("kern.jinghu_vdec_status: \(s.vdecRaw)")
+        lines.append("kern.jinghu_stylus_status: \(s.stylusRaw)")
+        lines.append("kern.jinghu_dp_status: \(s.dpRaw)")
+        lines.append("kern.jinghu_npu_status: \(s.npuRaw)")
+        let content = lines.joined(separator: "\n") + "\n"
+        try? content.write(toFile: path, atomically: true, encoding: .utf8)
+
+        let alert = NSAlert()
+        alert.messageText = "诊断报告已导出"
+        alert.informativeText = "已保存至：\(path)"
+        alert.addButton(withTitle: "好的")
+        alert.runModal()
+    }
+
+    @objc private func quitApp() {
+        if sleepAssertionId != 0 { IOPMAssertionRelease(sleepAssertionId) }
+        NSApp.terminate(nil)
+    }
+
+    private func refreshNow() {
+        let dashVisible = (dashboard?.window?.isVisible == true)
+        rescheduleTimer(interval: dashVisible ? 2.0 : 5.0)
+
+        let snap = collector.collect()
+        latestSnap = snap
+
+        let pwr = String(format: "%+.0fW", snap.battWatts)
+        let awakeTag = keepAwake ? " ☀" : ""
+        statusItem.button?.title = String(format: "O1 %d%% %@ %.1f°C%@", snap.battSoc, pwr, snap.battTempC, awakeTag)
+
+        menuSummaryItem.title = String(format: "电池 %d%% · %.2fV · %+dmA (%.1f°C)", snap.battSoc, Double(snap.battMv)/1000.0, snap.battMa, snap.battTempC)
+        menuSocItem.title = "Tier \(snap.dvfsTier) · X925 \(snap.cpuMhz[3])MHz · GPU \(snap.gpuMhz)MHz · DDR \(snap.ddrMbps)"
+        menuVdecItem.title = "4K硬解 \(snap.vdecOkFrames)帧 (\(snap.vdecHwOn ? "\(snap.vdecClkMhz)MHz" : "已自动休眠")) · TBU \(snap.tbuFlips)帧"
+
+        if dashVisible, let d = dashboard {
+            let checks = collector.buildSubsystemChecks(snap)
+            d.update(snapshot: snap, checks: checks)
+        }
+    }
+}
+
+private let app = NSApplication.shared
+private let delegate = JinghuStatusApp()
+app.delegate = delegate
+app.run()

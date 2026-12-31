@@ -1,0 +1,488 @@
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index 19e7e67..34fa008 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -84,8 +84,20 @@
+ 
+ #include <arm64/proc_reg.h>
+ #include <pexpert/arm64/boot.h>
++#if __has_include(<arm64/ppl/sart.h>)
++#if XNU_MONITOR_ANS2_SART
+ #include <arm64/ppl/sart.h>
++#endif
++#if XNU_MONITOR_UAT_PPL
+ #include <arm64/ppl/uat.h>
++#endif
++#else
++/* Public source omits the SART DMA filter; non-Apple SoCs have none. */
++static inline void
++sart_bootstrap(void)
++{
++}
++#endif
+ 
+ #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR)
+ #include <arm64/amcc_rorgn.h>
+@@ -113,7 +125,12 @@
+ #include <IOKit/IOHibernatePrivate.h>
+ #endif /* HIBERNATION */
+ 
++#if defined(XNU_ARM64_16K_PAGES) && XNU_ARM64_16K_PAGES
++/* Dynamic root allocations are for TTBR0. TTBR1 is allocated at bootstrap. */
++#define PMAP_L1_MAX_ENTRY (ARM_PTE_T0_REGION_MASK(TCR_EL1_BOOT) >> ARM_TT_L1_SHIFT)
++#else
+ #define PMAP_L1_MAX_ENTRY (ARM_PTE_T1_REGION_MASK(TCR_EL1_BOOT) >> ARM_TT_L1_SHIFT)
++#endif
+ #define PMAP_ROOT_ALLOC_SIZE ((PMAP_L1_MAX_ENTRY + 1) * sizeof(tt_entry_t))
+ 
+ #ifndef __ARM64_PMAP_SUBPAGE_L1__
+@@ -317,6 +334,27 @@ const struct page_table_attr pmap_pt_attr_16k = {
+ 	.pta_va_valid_mask = ARM_PTE_T0_REGION_MASK(TCR_EL1_16KB),
+ };
+ 
++#if defined(XNU_ARM64_16K_PAGES) && XNU_ARM64_16K_PAGES
++/* TTBR1 uses the same 16 KiB granule and levels, with a shorter 39-bit L1 index. */
++static const struct page_table_attr bcm2837_16k_kernel_pt_attr = {
++	.pta_level_info = pmap_table_level_info_16k,
++	.pta_root_level = PMAP_TT_L1_LEVEL,
++	.pta_commpage_level = PMAP_TT_L2_LEVEL,
++	.pta_max_level = PMAP_TT_L3_LEVEL,
++	.pta_ops = &native_pt_ops,
++	.ap_ro = ARM_PTE_AP(AP_RORO),
++	.ap_rw = ARM_PTE_AP(AP_RWRW),
++	.ap_rona = ARM_PTE_AP(AP_RONA),
++	.ap_rwna = ARM_PTE_AP(AP_RWNA),
++	.ap_xn = ARM_PTE_PNX | ARM_PTE_NX,
++	.ap_x = ARM_PTE_PNX,
++	.pta_page_size = 16384,
++	.pta_pagezero_size = 16384,
++	.pta_page_shift = 14,
++	.pta_va_valid_mask = ARM_PTE_T1_REGION_MASK(TCR_EL1_16KB),
++};
++#endif
++
+ #if __ARM_16K_PG__
+ const struct page_table_attr * const native_pt_attr = &pmap_pt_attr_16k;
+ #else /* !__ARM_16K_PG__ */
+@@ -495,6 +533,11 @@ SIMPLE_LOCK_DECLARE(phys_backup_lock, 0);
+ 
+ SECURITY_READ_ONLY_LATE(pmap_paddr_t)   vm_first_phys = (pmap_paddr_t) 0;
+ SECURITY_READ_ONLY_LATE(pmap_paddr_t)   vm_last_phys = (pmap_paddr_t) 0;
++/* Memory outside the managed span (pmap_data.h): its range, the index of its first page's entries, its adopted pages. */
++SECURITY_READ_ONLY_LATE(pmap_paddr_t)   vm_outside_first_phys = (pmap_paddr_t) 0;
++SECURITY_READ_ONLY_LATE(pmap_paddr_t)   vm_outside_last_phys = (pmap_paddr_t) 0;
++SECURITY_READ_ONLY_LATE(unsigned int)   vm_outside_first_index = UINT_MAX;
++SECURITY_READ_ONLY_LATE(uint64_t *)     vm_outside_valid = NULL;
+ 
+ SECURITY_READ_ONLY_LATE(boolean_t)      pmap_initialized = FALSE;       /* Has pmap_init completed? */
+ 
+@@ -1544,7 +1587,7 @@ pmap_set_xprr_perm(
+ {
+ 	pvh_assert_locked(pai);
+ 
+-	const vm_offset_t kva = phystokv(vm_first_phys + (pmap_paddr_t)ptoa(pai));
++	const vm_offset_t kva = phystokv(pai_to_pa(pai));
+ 	pt_entry_t * const ptep = pmap_pte(kernel_pmap, kva);
+ 
+ 	pmap_set_pte_xprr_perm(ptep, expected_perm, new_perm);
+@@ -2249,6 +2292,16 @@ pmap_bootstrap(
+ 	lck_attr_setdefault(&pmap_lck_rw_attr);
+ 	pmap_lck_rw_attr.lck_attr_val |= LCK_ATTR_RW_NO_SLEEP;
+ 
++#if defined(__arm64__)
++	arm64_icache_check_cpu_ctr();
++	{
++		uint64_t ctr = __builtin_arm_rsr64("CTR_EL0");
++		kprintf("pmap_bootstrap: CTR_EL0=0x%llx L1Ip=%llu IminLine=%u icache_pipt_state=%d\n",
++		    ctr, (ctr & CTR_EL0_L1Ip_MASK) >> CTR_EL0_L1Ip_OFFSET,
++		    4u << (ctr & 0xFu), arm64_icache_pipt_state);
++	}
++#endif
++
+ #if XNU_MONITOR
+ #if (DEVELOPMENT || DEBUG) || CONFIG_CSR_FROM_DT
+ 	pmap_ppl_disable = ml_unsafe_kernel_text();
+@@ -2268,6 +2321,9 @@ pmap_bootstrap(
+ #if ARM_PARAMETERIZED_PMAP
+ 	kernel_pmap->pmap_pt_attr = native_pt_attr;
+ #endif /* ARM_PARAMETERIZED_PMAP */
++#if defined(XNU_ARM64_16K_PAGES) && XNU_ARM64_16K_PAGES
++	kernel_pmap->pmap_pt_attr = &bcm2837_16k_kernel_pt_attr;
++#endif
+ #if HAS_APPLE_PAC
+ 	kernel_pmap->disable_jop = 0;
+ #endif /* HAS_APPLE_PAC */
+@@ -2703,7 +2759,9 @@ pmap_virtual_region(
+ /*
+  * Routines to track and allocate physical pages during early boot.
+  * On most systems that memory runs from first_avail through to avail_end
+- * with no gaps.
++ * with no gaps. Where the loader lists excluded ranges inside it, their
++ * pages are not available: the boot allocator steps over them, and the
++ * enumeration for the linear page array reports them without counting them.
+  */
+ 
+ static unsigned int avail_page_count = 0;
+@@ -2722,9 +2780,30 @@ initialize_ram_ranges(void)
+ 	assert(first <= end);
+ 	assert(first == (first & ~PAGE_MASK));
+ 	assert(end == (end & ~PAGE_MASK));
+-	avail_page_count = atop(end - first);
++	avail_page_count = atop(end - first - arm_vm_excluded_bytes(first, end));
+ 
+ 	need_ram_ranges_init = false;
++
++	pmap_paddr_t excluded_base, excluded_end;
++	for (pmap_paddr_t pa = 0; arm_vm_excluded_range(pa, &excluded_base, &excluded_end); pa = excluded_end) {
++		printf("pmap: excluded memory 0x%llx..0x%llx (%llu KB)\n", (unsigned long long)excluded_base,
++		    (unsigned long long)excluded_end, (unsigned long long)((excluded_end - excluded_base) >> 10));
++	}
++}
++
++/**
++ * Whether the page lies in a range of the managed span that is not usable
++ * memory.
++ *
++ * @param pn the physical page number to query.
++ */
++bool
++pmap_page_is_excluded(ppnum_t pn)
++{
++	const pmap_paddr_t pa = ptoa(pn);
++	pmap_paddr_t base, end;
++
++	return arm_vm_excluded_range(pa, &base, &end) && base <= pa;
+ }
+ 
+ unsigned int
+@@ -2753,6 +2832,16 @@ pmap_next_page_hi(
+ 	ppnum_t            * pnum,
+ 	__unused boolean_t might_free)
+ {
++	pmap_paddr_t base, end;
++
++	if (need_ram_ranges_init) {
++		initialize_ram_ranges();
++	}
++
++	/* Stolen memory is mapped page by page, so it continues behind an excluded range. */
++	while (first_avail != avail_end && arm_vm_excluded_range(first_avail, &base, &end) && base <= first_avail) {
++		first_avail = end;
++	}
+ 	return pmap_next_page(pnum);
+ }
+ 
+@@ -2768,8 +2857,14 @@ pmap_next_page(
+ 	if (first_avail != avail_end) {
+ 		*pnum = (ppnum_t)atop(first_avail);
+ 		first_avail += PAGE_SIZE;
+-		assert(avail_page_count > 0);
+-		--avail_page_count;
++		/*
++		 * The page array is linear, so the page of an excluded range is reported
++		 * in its place. The caller asks pmap_page_is_excluded() and keeps it.
++		 */
++		if (!pmap_page_is_excluded(*pnum)) {
++			assert(avail_page_count > 0);
++			--avail_page_count;
++		}
+ 		return TRUE;
+ 	}
+ 	assert(avail_page_count == 0);
+@@ -2819,7 +2914,8 @@ pmap_init(
+ 	 *	structures for pages we allocate to be page tables in
+ 	 *	pmap_expand().
+ 	 */
+-	_vm_object_allocate(mem_size, pmap_object, VM_MAP_SERIAL_SPECIAL);
++	/* A page's offset in the object is its index in the per-page tables: the span's pages, then those outside it. */
++	_vm_object_allocate(mem_size + (vm_outside_last_phys - vm_outside_first_phys), pmap_object, VM_MAP_SERIAL_SPECIAL);
+ 	pmap_object->copy_strategy = MEMORY_OBJECT_COPY_NONE;
+ 
+ 	/*
+@@ -2940,9 +3036,9 @@ pmap_assert_free(ppnum_t ppnum)
+ 		pmap_t pmap = ptep_get_pmap(first_ptep);
+ 		const char *type = (pmap == kernel_pmap) ? "Kernel" : "User";
+ 
+-		panic("%s: Found at least one mapping to %#llx. First PTEP (%p) is a "
+-		    "%s CPU mapping (pmap: %p)",
+-		    __func__, (uint64_t)pa, first_ptep, type, pmap);
++		panic("%s: Found at least one mapping to 0x%llx. First PTEP (%p) is a "
++		    "%s CPU mapping (pmap: %p) pte 0x%llx pai %u",
++		    __func__, (uint64_t)pa, first_ptep, type, pmap, (unsigned long long)*first_ptep, pai);
+ 	}
+ }
+ #endif /* MACH_ASSERT */
+@@ -4120,7 +4216,7 @@ pmap_set_ptov_ap(unsigned int pai __unused, unsigned int ap __unused, boolean_t
+ {
+ #if __ARM_PTE_PHYSMAP__
+ 	pvh_assert_locked(pai);
+-	vm_offset_t kva = phystokv(vm_first_phys + (pmap_paddr_t)ptoa(pai));
++	vm_offset_t kva = phystokv(pai_to_pa(pai));
+ 	pt_entry_t *pte_p = pmap_pte(kernel_pmap, kva);
+ 
+ 	pt_entry_t tmplate = *pte_p;
+@@ -4179,6 +4275,11 @@ pmap_remove_range_options(
+ 	if (__improbable((pmap == kernel_pmap) && (va >= physmap_base) && (va < physmap_end))) {
+ 		panic("%s: attempt to remove mappings from the physical aperture for va: %p", __func__, (const void *) va);
+ 	}
++	/* The aperture's addresses of the memory outside the managed span (arm_vm_init.c) likewise. */
++	extern const vm_map_address_t arm_vm_outside_va, arm_vm_outside_va_end;
++	if (__improbable((pmap == kernel_pmap) && (va >= arm_vm_outside_va) && (va < arm_vm_outside_va_end))) {
++		panic("%s: attempt to remove mappings from the physical aperture for va: %p", __func__, (const void *) va);
++	}
+ 
+ 	num_removed = 0;
+ 	num_unwired = 0;
+@@ -4510,7 +4611,7 @@ pmap_remove_options(
+ 	while (va < end) {
+ 		vm_map_address_t l;
+ 
+-#if XNU_TARGET_OS_XR
++#if XNU_TARGET_OS_XR || defined(__arm64__)
+ 		/* rdar://84856940 */
+ 		unsigned int const BATCH_SIZE = 128 * pt_attr_leaf_size(pt_attr);
+ 
+@@ -4522,9 +4623,9 @@ pmap_remove_options(
+ 			// We're not allowed to cross an L2 boundary.
+ 			l = l_twig;
+ 		}
+-#else /* XNU_TARGET_OS_XR */
++#else
+ 		l = ((va + pt_attr_twig_size(pt_attr)) & ~pt_attr_twig_offmask(pt_attr));
+-#endif /* XNU_TARGET_OS_XR */
++#endif
+ 		if (l > end) {
+ 			l = end;
+ 		}
+@@ -4948,12 +5049,12 @@ pmap_page_protect_options_with_flush_range(
+ #if XNU_MONITOR
+ 			if (__improbable(pvh_flags & PVH_FLAG_LOCKDOWN_MASK)) {
+ 				panic("pmap_page_protect: ppnum 0x%x locked down, cannot be owned by iommu %p, pve_p=%p",
+-				    ppnum, ptep_get_iommu(pte_p), pve_p);
++				    ppnum, (void *)pte_p, pve_p);
+ 			}
+ #endif
+ 			if (remove && (options & PMAP_OPTIONS_COMPRESSOR)) {
+ 				panic("pmap_page_protect: attempt to compress ppnum 0x%x owned by iommu %p, pve_p=%p",
+-				    ppnum, ptep_get_iommu(pte_p), pve_p);
++				    ppnum, (void *)pte_p, pve_p);
+ 			}
+ 			goto protect_skip_pve_pass1;
+ 		}
+@@ -5966,6 +6067,12 @@ MARK_AS_PMAP_TEXT static pt_entry_t
+ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
+ {
+ 	pt_entry_t pte;
++	const unsigned int type = wimg & VM_WIMG_MASK;
++	if ((type == VM_WIMG_IO || type == VM_WIMG_RT || type == VM_WIMG_POSTED ||
++	    type == VM_WIMG_POSTED_REORDERED || type == VM_WIMG_POSTED_COMBINED_REORDERED ||
++	    type == VM_WIMG_WCOMB) && (is_dram_addr(pa) || pa_valid(pa))) {
++		return ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) | ARM_PTE_NX | ARM_PTE_PNX;
++	}
+ 
+ 	switch (wimg & (VM_WIMG_MASK)) {
+ 	case VM_WIMG_IO:
+@@ -6180,6 +6287,8 @@ pmap_construct_pte(
+ 	return pte;
+ }
+ 
++MARK_AS_PMAP_TEXT static void pmap_phys_write_disable(vm_address_t va);
++
+ MARK_AS_PMAP_TEXT kern_return_t
+ pmap_enter_options_internal(
+ 	pmap_t pmap,
+@@ -7235,7 +7344,9 @@ void
+ pmap_sync_page_attributes_phys(
+ 	ppnum_t pp)
+ {
+-	flush_dcache((vm_offset_t) (pp << PAGE_SHIFT), PAGE_SIZE, TRUE);
++	/* ptoa() widens before the shift: pp << PAGE_SHIFT is a 32-bit shift and drops the high bits of physical
++	 * addresses at or above 4 GiB (all of DRAM on boards whose memory starts there), which phystokv() then rejects. */
++	flush_dcache((vm_offset_t) ptoa(pp), PAGE_SIZE, TRUE);
+ }
+ 
+ #if CONFIG_COREDUMP
+@@ -7808,12 +7919,70 @@ pmap_has_managed_page(ppnum_t first, ppnum_t last)
+ 		return FALSE;
+ 	}
+ 	if (ptoa(last) < vm_first_phys) {
++		/* Below the span only the adopted pages of the memory outside it are managed. */
++		for (ppnum_t pn = first; pn <= last; pn++) {
++			if (ptoa(pn) >= vm_outside_last_phys) {
++				break;
++			}
++			if (pa_valid(ptoa(pn))) {
++				return TRUE;
++			}
++		}
+ 		return FALSE;
+ 	}
+ 
+ 	return TRUE;
+ }
+ 
++/*
++ * Make one page of the memory outside the managed span a kernel-managed page: map it in the physical aperture, as
++ * the span's own pages are (kernel read-write, never executable), then mark it. The caller owns the page: nothing
++ * maps it, and it is not handed to the VM before this returns. Not for pages the firmware keeps.
++ */
++kern_return_t
++pmap_adopt_outside_page(ppnum_t pn)
++{
++	const pmap_paddr_t pa = ptoa(pn);
++
++	if ((pa < vm_outside_first_phys) || (pa >= vm_outside_last_phys)) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	const unsigned int page = (unsigned int)atop(pa - vm_outside_first_phys);
++	const uint64_t bit = 1ULL << (page % 64);
++	if (os_atomic_load(&vm_outside_valid[page / 64], relaxed) & bit) {
++		return KERN_ALREADY_IN_SET;
++	}
++
++	const vm_map_address_t va = phystokv(pa);
++	const pt_attr_t * const pt_attr = pmap_get_pt_attr(kernel_pmap);
++	pt_entry_t *ptep;
++
++	while ((ptep = pmap_pte(kernel_pmap, va)) == PT_ENTRY_NULL) {
++		const kern_return_t kr = pmap_expand(kernel_pmap, va, 0, pt_attr_leaf_level(pt_attr));
++		if (kr != KERN_SUCCESS) {
++			return kr;
++		}
++	}
++	if (__improbable(*ptep != ARM_PTE_EMPTY)) {
++		panic("%s: aperture address %p of page 0x%x is mapped: 0x%llx", __func__, (void *)va, pn, (unsigned long long)*ptep);
++	}
++	pt_entry_t pte = pa_to_pte(pa) | ARM_PTE_TYPE_VALID | ARM_PTE_AF | ARM_PTE_SH(SH_OUTER_MEMORY) |
++	    ARM_PTE_ATTRINDX(CACHE_ATTRINDX_DEFAULT) | ARM_PTE_AP(AP_RWNA) | ARM_PTE_NX | ARM_PTE_PNX;
++#if __ARM_KERNEL_PROTECT__
++	pte |= ARM_PTE_NG;
++#endif /* __ARM_KERNEL_PROTECT__ */
++	write_pte_strong(ptep, pte);
++	/* The loader's map called the page free; a load the system refuses says it is another owner's. */
++	extern bool ml_memory_probe(vm_offset_t va);
++	if (!ml_memory_probe(va)) {
++		write_pte_strong(ptep, ARM_PTE_EMPTY);
++		flush_mmu_tlb_region(va, PAGE_SIZE);
++		return KERN_PROTECTION_FAILURE;
++	}
++	os_atomic_or(&vm_outside_valid[page / 64], bit, release);
++	return KERN_SUCCESS;
++}
++
+ /*
+  * The state maintained by the noencrypt functions is used as a
+  * debugging aid on ARM.  This incurs some overhead on the part
+@@ -10927,7 +11096,7 @@ pmap_batch_set_cache_attributes_internal(
+ 				pmap_update_pp_attr_wimg_bits_locked(pai, cacheattr);
+ 			}
+ 
+-			if (wimg_bits_new == VM_WIMG_RT && wimg_bits_prev != VM_WIMG_RT) {
++			if (wimg_bits_new != VM_WIMG_DEFAULT && wimg_bits_prev == VM_WIMG_DEFAULT) {
+ 				rt_cache_flush_pass_needed = true;
+ 			}
+ 
+@@ -11009,7 +11178,9 @@ pmap_batch_set_cache_attributes_internal(
+ 		 * cache fills that defeat the uncacheable requirement of the RT memory type.
+ 		 * In those cases, strong DSB must instead be employed to drain the prefetcher.
+ 		 */
+-		arm64_sync_tlb((cacheattr & VM_WIMG_MASK) == VM_WIMG_RT);
++		arm64_sync_tlb((cacheattr & VM_WIMG_MASK) == VM_WIMG_RT ||
++		    (cacheattr & VM_WIMG_MASK) == VM_WIMG_WCOMB ||
++		    (cacheattr & VM_WIMG_MASK) == VM_WIMG_IO);
+ #endif
+ 
+ 		if (rt_cache_flush_pass_needed) {
+@@ -11055,7 +11226,7 @@ pmap_batch_set_cache_attributes_internal(
+ 				panic("%s: page is not managed; addr: 0x%016llx", __func__, paddr);
+ 			}
+ 
+-			CleanPoC_DcacheRegion_Force_nopreempt_nohid(phystokv(paddr), PAGE_SIZE);
++			FlushPoC_DcacheRegion(phystokv(paddr), PAGE_SIZE);
+ 
+ 			page_index++;
+ 
+@@ -11586,12 +11757,19 @@ static_assert((_COMM_PAGE32_BASE_ADDRESS & ~ARM_TT_L2_OFFMASK) >= VM_MAX_ADDRESS
+  */
+ 
+ #elif (ARM_PGSHIFT == 12)
++#if !XNU_TARGET_OS_OSX
+ /**
+  * Ensure that 64-bit devices using 4K pages can nest the commpage completely
+  * above the maximum userspace VA.
+  */
+ static_assert((_COMM_PAGE64_BASE_ADDRESS & ~ARM_TT_L1_OFFMASK) >= MACH_VM_MAX_ADDRESS);
+ #else
++/*
++ * macOS userspace on 4K pages: as on 16K macOS (above), the commpage lives within the userspace VA range and the VM
++ * keeps it as a reserved region (vm_reserved_regions).
++ */
++#endif
++#else
+ #error Nested shared page mapping is unsupported on this config
+ #endif
+ 
+@@ -11799,14 +11977,15 @@ pmap_is_exotic(
+ }
+ 
+ 
+-/* ARMTODO -- an implementation that accounts for
+- * holes in the physical map, if any.
++/*
++ * A page of managed memory. The pages of an excluded range lie inside the
++ * managed span and are not memory.
+  */
+ boolean_t
+ pmap_valid_page(
+ 	ppnum_t pn)
+ {
+-	return pa_valid(ptoa(pn));
++	return pa_valid(ptoa(pn)) && !pmap_page_is_excluded(pn);
+ }
+ 
+ boolean_t
+@@ -12237,13 +12416,15 @@ pmap_unpin_kernel_pages(vm_offset_t kva __unused, size_t nbytes __unused)
+ #endif /* !XNU_MONITOR */
+ 
+ 
++#if PMAP_CS_PPL_MONITOR || PMAP_CS_INCLUDE_CODE_SIGNING
+ MARK_AS_PMAP_TEXT static inline void
+ pmap_cs_lockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
+ {
+ #if XNU_MONITOR
+ 	pmap_ppl_lockdown_pages(kva, size, PVH_FLAG_LOCKDOWN_CS, ppl_writable);
+ #else
+-	pmap_ppl_lockdown_pages(kva, size, 0, ppl_writable);
++	/* Without a monitor there is no lockdown state. */
++#pragma unused(kva, size, ppl_writable)
+ #endif
+ }
+ 
+@@ -12253,10 +12434,13 @@ pmap_cs_unlockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
+ #if XNU_MONITOR
+ 	pmap_ppl_unlockdown_pages(kva, size, PVH_FLAG_LOCKDOWN_CS, ppl_writable);
+ #else
+-	pmap_ppl_unlockdown_pages(kva, size, 0, ppl_writable);
++	/* Without a monitor there is no lockdown state. */
++#pragma unused(kva, size, ppl_writable)
+ #endif
+ }
+ 
++#endif /* PMAP_CS_PPL_MONITOR || PMAP_CS_INCLUDE_CODE_SIGNING */
++
+ /**
+  * Perform basic validation checks on the destination only and
+  * corresponding offset/sizes prior to writing to a read only allocation.
+@@ -15271,3 +15455,12 @@ pmap_test_text_corruption_internal(pmap_paddr_t pa)
+ 	return KERN_SUCCESS;
+ }
+ #endif /* DEVELOPMENT || DEBUG */
++
++#if SCHED_HYGIENE_DEBUG && (DEBUG || DEVELOPMENT)
++/* Public source omits the debug variant; check the urgent AST only. */
++bool
++pmap_pending_preemption(void)
++{
++	return _pmap_pending_preemption_real();
++}
++#endif /* SCHED_HYGIENE_DEBUG && (DEBUG || DEVELOPMENT) */
