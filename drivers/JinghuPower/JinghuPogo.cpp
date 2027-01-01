@@ -37,10 +37,10 @@ uint32_t jinghu_backlight_is_display_blank(void) __attribute__((weak_import));
 extern const uint8_t  jinghu_fw_nanosic_mcu[];
 extern const uint32_t jinghu_fw_nanosic_mcu_sz;
 
-/* NativeHidInput Pogo sink (Report 1 keyboard, Report 2 consumer, Report 5 pointer) */
+/* NativeHidInput Pogo keyboard, consumer and multitouch reports. */
 void native_pogo_publish_keyboard(uint8_t modifiers, const uint8_t keys6[6]) __attribute__((weak_import));
 void native_pogo_publish_consumer(uint16_t usage) __attribute__((weak_import));
-void native_pogo_publish_pointer(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel_v, int8_t wheel_h) __attribute__((weak_import));
+void native_pogo_publish_touchpad(const uint8_t *packet) __attribute__((weak_import));
 
 volatile uint32_t jinghu_pogo_stage    = 0u; /* 0=off,1=mapped,2=rails,3=i2c,4=rom,5=fw_ok,6=running */
 volatile uint32_t jinghu_pogo_attached = 0u;
@@ -55,10 +55,17 @@ constexpr uint32_t kCrgClkgt2W1s = 0x020u;
 constexpr uint32_t kCrgRst1W1s   = 0x110u;
 constexpr uint32_t kCrgRst2W1s   = 0x120u;
 
-constexpr uint32_t kGpioDdr      = 0x04u;
-constexpr uint32_t kGpioDr0      = 0x08u;
-constexpr uint32_t kGpioDr1      = 0x0Cu;
-constexpr uint32_t kGpioExt      = 0x50u;
+constexpr uint32_t kGpioDdr           = 0x04u;
+constexpr uint32_t kGpioDr0           = 0x08u;
+constexpr uint32_t kGpioDr1           = 0x0Cu;
+constexpr uint32_t kGpioIntEn         = 0x30u;
+constexpr uint32_t kGpioIntMask       = 0x34u;
+constexpr uint32_t kGpioIntTypeLevel  = 0x38u;
+constexpr uint32_t kGpioIntPolarity   = 0x3Cu;
+constexpr uint32_t kGpioRawIntStatus  = 0x44u;
+constexpr uint32_t kGpioPortAEoi      = 0x4Cu;
+constexpr uint32_t kGpioExt           = 0x50u;
+constexpr uint32_t kPogoIrqMask       = (1u << 18); /* GPIO_050 on dw_gpio1 */
 
 constexpr uint32_t kI2cCon       = 0x00u;
 constexpr uint32_t kI2cTar       = 0x04u;
@@ -203,6 +210,27 @@ static void setNsIomux(volatile uint8_t *iom, uint32_t off, uint32_t func)
     if (nv != v) wr32(iom, off, nv);
 }
 
+static void setupIrqLatch()
+{
+    if (!gPogo.gpio1) return;
+    /* Mask from GIC first, then latch rising-edge / active-HIGH pulses on GPIO_050. */
+    wr32(gPogo.gpio1, kGpioIntMask,      rd32(gPogo.gpio1, kGpioIntMask)      | kPogoIrqMask);
+    wr32(gPogo.gpio1, kGpioIntTypeLevel, rd32(gPogo.gpio1, kGpioIntTypeLevel) | kPogoIrqMask);
+    wr32(gPogo.gpio1, kGpioIntPolarity,  rd32(gPogo.gpio1, kGpioIntPolarity)  | kPogoIrqMask);
+    wr32(gPogo.gpio1, kGpioPortAEoi,     kPogoIrqMask);
+    wr32(gPogo.gpio1, kGpioIntEn,        rd32(gPogo.gpio1, kGpioIntEn)        | kPogoIrqMask);
+}
+
+static bool pogoIrqPending()
+{
+    if (!gPogo.gpio1) return false;
+    if ((rd32(gPogo.gpio1, kGpioRawIntStatus) & kPogoIrqMask) != 0u) {
+        wr32(gPogo.gpio1, kGpioPortAEoi, kPogoIrqMask);
+        return true;
+    }
+    return (rd32(gPogo.gpio1, kGpioExt) & kPogoIrqMask) != 0u;
+}
+
 static void setupPinsNs()
 {
     setNsIomux(gPogo.periIom, XRING_KBD_PERI_MUX_G136, XRING_KBD_MUX_FUNC_I2C10);
@@ -214,6 +242,7 @@ static void setupPinsNs()
     /* PAD_GPIO_050 (dw_gpio1 bit 18) & PAD_GPIO_057 (bit 25) = inputs; NEVER touch LPIS 0x834! */
     gpioSetIn(gPogo.gpio1, 18u);
     gpioSetIn(gPogo.gpio1, 25u);
+    setupIrqLatch();
 }
 
 static void inspectRails()
@@ -490,7 +519,7 @@ static bool loadFirmwareIfBootRom()
     if (ok) {
         uint8_t scmd[2] = { XRING_KBD_REG_BOOT, XRING_KBD_BOOT_CMD_START };
         ok = i2cWriteRaw(scmd, 2u);
-        IOSleep(60);
+        IOSleep(200);
     }
     gPogo.kbd.fw_stage = ok ? XRING_KBD_FW_STAGE_LOADED : XRING_KBD_FW_STAGE_ERR;
     if (ok) {
@@ -512,13 +541,6 @@ static void sendHandshake()
     (void)i2cWriteRaw(gPogo.txCmd, xring_kbd_build_query_attach(gPogo.txCmd, wr));
 }
 
-static inline int8_t clampS8(int32_t v)
-{
-    if (v > 127) return 127;
-    if (v < -127) return -127;
-    return static_cast<int8_t>(v);
-}
-
 static void sinkOnKeyboard(void *, uint8_t mod, const uint8_t keys[6])
 {
     if (&native_pogo_publish_keyboard != nullptr) {
@@ -535,12 +557,10 @@ static void sinkOnConsumer(void *, uint16_t u0, uint16_t)
     }
 }
 
-static void sinkOnPointer(void *, uint8_t btn, int16_t dx, int16_t dy, int8_t wv, int8_t wh)
+static void sinkOnTouchpad(void *, const uint8_t *packet)
 {
-    if (&native_pogo_publish_pointer != nullptr) {
-        native_pogo_publish_pointer(btn, clampS8(dx), clampS8(dy), wv, wh);
-        gPogo.tpPkts++;
-    }
+    gPogo.tpPkts++;
+    if (&native_pogo_publish_touchpad != nullptr) native_pogo_publish_touchpad(packet);
 }
 
 static void sinkOnAttach(void *, bool attached)
@@ -550,30 +570,39 @@ static void sinkOnAttach(void *, bool attached)
            attached ? "ATTACHED" : "DETACHED",
            gPogo.kbd.ver803[0], gPogo.kbd.ver803[1],
            gPogo.kbd.ver176[0], gPogo.kbd.ver176[1]);
-    if (!attached && &native_pogo_publish_keyboard != nullptr) {
+    if (attached) {
+        sendHandshake();
+    } else if (&native_pogo_publish_keyboard != nullptr) {
         uint8_t z[6] = {};
         native_pogo_publish_keyboard(0u, z);
     }
+    if (!attached && &native_pogo_publish_touchpad != nullptr) native_pogo_publish_touchpad(nullptr);
 }
 
-static void drainFramesOnce()
+static xring_kbd_sink_t makePogoSink()
 {
     xring_kbd_sink_t sink{};
     sink.on_keyboard       = sinkOnKeyboard;
     sink.on_consumer       = sinkOnConsumer;
-    sink.on_pointer        = sinkOnPointer;
+    sink.on_touchpad27     = sinkOnTouchpad;
     sink.on_attach_changed = sinkOnAttach;
+    return sink;
+}
+
+static void drainFramesOnce()
+{
+    const xring_kbd_sink_t sink = makePogoSink();
 
     for (unsigned n = 0u; n < 8u; ++n) {
-        if (gpioRead(gPogo.gpio1, 18u) != 0) break; /* IRQ GPIO_050 active-low */
+        if (!pogoIrqPending()) break; /* GPIO_050 is rising-edge / active-HIGH */
         gPogo.irqPolls++;
         memset(gPogo.rxBuf, 0, sizeof(gPogo.rxBuf));
         if (!i2cWriteRead(XRING_KBD_REG_READ, gPogo.rxBuf, XRING_KBD_FRAME_BYTES)) break;
 
-        if (xring_kbd_parse_frame(&gPogo.kbd, &gPogo.cfg, gPogo.rxBuf, sizeof(gPogo.rxBuf), pogoNowMs(), &sink) == 0) {
-            jinghu_pogo_frames++;
-            jinghu_pogo_attached = gPogo.kbd.attached ? 1u : 0u;
-        }
+        const int subs = xring_kbd_parse_frame(&gPogo.kbd, &gPogo.cfg, gPogo.rxBuf, sizeof(gPogo.rxBuf), pogoNowMs(), &sink);
+        if (subs <= 0) break;
+        jinghu_pogo_frames++;
+        jinghu_pogo_attached = gPogo.kbd.attached ? 1u : 0u;
     }
 }
 
@@ -598,6 +627,8 @@ static void pogoWorker(void *, wait_result_t)
 {
     IOSleep(4500); /* Let SPMI, GPIO, and NativeHidInput finish boot bringup first */
     xring_kbd_cfg_default(&gPogo.cfg);
+    gPogo.cfg.flip_y = false; /* O80 floating keyboard touchpad Y is already top-down */
+    gPogo.cfg.keep_lone = true;
     xring_kbd_state_init(&gPogo.kbd);
 
     vm_offset_t vCrg  = ml_io_map(XRING_KBD_PERI_CRG_PA, 0x1000u);
@@ -648,8 +679,14 @@ static void pogoWorker(void *, wait_result_t)
         if (jinghu_pogo_stage >= 5u && gPogo.railsOn) {
             drainFramesOnce();
             const uint64_t now = pogoNowMs();
-            if (gPogo.kbd.attached && (now - lastKeepaliveMs) >= 12000ULL) {
-                (void)i2cWriteRaw(gPogo.txCmd, xring_kbd_build_screen(gPogo.txCmd, gPogo.cfg.write_reg, true));
+            const xring_kbd_sink_t sink = makePogoSink();
+            xring_kbd_tick_timers(&gPogo.kbd, now, &sink);
+            if ((now - lastKeepaliveMs) >= 12000ULL) {
+                if (gPogo.kbd.attached) {
+                    (void)i2cWriteRaw(gPogo.txCmd, xring_kbd_build_screen(gPogo.txCmd, gPogo.cfg.write_reg, true));
+                } else {
+                    sendHandshake();
+                }
                 lastKeepaliveMs = now;
             }
         }
@@ -659,7 +696,7 @@ static void pogoWorker(void *, wait_result_t)
         if (gPogo.kbd.attached && !blank) {
             IOSleep(8);
         } else {
-            IOSleep(blank ? 500 : 250);
+            IOSleep(blank ? 500 : 16);
         }
     }
 }
@@ -684,7 +721,7 @@ extern "C" size_t jinghu_pogo_format_status(char *out, size_t cap)
     int n = snprintf(out, cap,
         "pogo  : stage=%u att=%u rails=%u(hldo3=%umV/0x%02x,mldo5=%umV/en%u) gpio(irq=%d,st=%d)\n"
         "wn8030: boot_id=0x%02x fw_stage=%u boot_st=0x%02x fw_ver=0x%04x mcu=%u.%u kb=%u.%u\n"
-        "stats : frm=%u irq=%u kbd=%u cons=%u tp=%u tx=%u i2c_err=%u abrt=0x%x ctrl=%u\n"
+        "stats : frm=%u irq=%u kbd=%u cons=%u tp=%u tx=%u i2c_err=%u abrt=0x%x ctrl=%u inv=%u auth=%u/0x%02x kst=0x%02x\n"
         "msg   : %s",
         jinghu_pogo_stage, jinghu_pogo_attached, gPogo.railsOn ? 1u : 0u,
         gPogo.hldo3Mv, gPogo.hldo3Pwr, gPogo.mldo5Mv, gPogo.mldo5En, irq, st,
@@ -692,6 +729,7 @@ extern "C" size_t jinghu_pogo_format_status(char *out, size_t cap)
         gPogo.kbd.ver803[0], gPogo.kbd.ver803[1], gPogo.kbd.ver176[0], gPogo.kbd.ver176[1],
         jinghu_pogo_frames, gPogo.irqPolls, gPogo.kbdPkts, gPogo.consPkts, gPogo.tpPkts,
         gPogo.kbd.tx_cmds, gPogo.kbd.i2c_errs, gPogo.kbd.last_abrt, gPogo.lastCtrl,
+        gPogo.kbd.rx_invalid, gPogo.kbd.auth_req_count, gPogo.kbd.auth_last_state, gPogo.kbd.last_kstat,
         gPogo.lastMsg);
     return (n > 0) ? static_cast<size_t>(n) : 0u;
 }
