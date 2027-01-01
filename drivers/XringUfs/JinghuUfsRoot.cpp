@@ -1196,6 +1196,25 @@ unsigned xring_ufs_data_store_mode(void)
     return mode;
 }
 
+uint64_t xring_ufs_data_store_avail_blocks(void)
+{
+    if (!__atomic_load_n(&xring_ufs_root_ready, __ATOMIC_ACQUIRE) || !gTransport.isOnline() || !gBackupGptVerified) {
+        return 0ULL;
+    }
+    ShngWriteGuard g = {};
+    if (shng_compute_write_guard(&gTail, &gManifest, SHNG_DATA_GUARD_LBAS, SHNG_DATA_LOG_RESERVE_LBAS, &g) != SHNG_OK) {
+        return 0ULL;
+    }
+    if (g.write_min_lba > SHNG_DATA_MAX_LBA32 || g.write_max_lba < g.write_min_lba) {
+        return 0ULL;
+    }
+    uint64_t maxLba = g.write_max_lba;
+    if (maxLba > SHNG_DATA_MAX_LBA32) {
+        maxLba = SHNG_DATA_MAX_LBA32;
+    }
+    return maxLba - g.write_min_lba + 1ULL;
+}
+
 unsigned xring_ufs_data_store_gpt_check(void)
 {
     if (!__atomic_load_n(&xring_ufs_root_ready, __ATOMIC_ACQUIRE) || !gTransport.isOnline()) {

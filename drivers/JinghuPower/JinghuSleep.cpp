@@ -37,6 +37,8 @@ IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), v
 int jinghu_spmi_ch1_read8(uint16_t reg, uint8_t *outVal) __attribute__((weak_import));
 int jinghu_spmi_ch1_write8(uint16_t reg, uint8_t val) __attribute__((weak_import));
 void jinghu_backlight_set_lid_blank(uint32_t blank) __attribute__((weak_import));
+uint32_t jinghu_backlight_is_display_blank(void) __attribute__((weak_import));
+void sheng_backlight_display(bool on) __attribute__((weak_import));
 void sheng_wifi_awdl_sleep_quiesce(void) __attribute__((weak_import));
 void sheng_wifi_awdl_radio_power(int on) __attribute__((weak_import));
 int armcpu_sleep_register(const struct armcpu_sleep_board *board) __attribute__((weak_import));
@@ -416,25 +418,37 @@ static const char *wakeSrcName(uint32_t src, uint32_t armReason)
 
 static IOReturn sleepWakeCb(void *, void *, natural_t message, IOService *, void *, vm_size_t)
 {
+    static uint32_t gBlankedBySleep = 0u;
     IOPMrootDomain *root = IOService::getPMRootDomain();
     switch (message) {
-    case kIOMessageSystemWillSleep:
+    case kIOMessageSystemWillSleep: {
         __atomic_store_n(&sheng_system_sleeping, 1u, __ATOMIC_RELEASE);
         kickWdt0LockFree();
         gWillSleepCnt = gWillSleepCnt + 1u;
         gLidClosedAtSleep = (gGpio0Va && !isLidOpenNow()) ? 1u : 0u;
         if (&sheng_wifi_awdl_sleep_quiesce != nullptr) sheng_wifi_awdl_sleep_quiesce();
-        if (&jinghu_backlight_set_lid_blank != nullptr) jinghu_backlight_set_lid_blank(1u);
+        const bool alreadyBlank = (&jinghu_backlight_is_display_blank != nullptr) &&
+                                  (jinghu_backlight_is_display_blank() != 0u);
+        gBlankedBySleep = alreadyBlank ? 0u : 1u;
+        if (&sheng_backlight_display != nullptr) {
+            sheng_backlight_display(false);
+        } else if (&jinghu_backlight_set_lid_blank != nullptr) {
+            jinghu_backlight_set_lid_blank(1u);
+        }
         kprintf("[JINGHU_SLEEP] WillSleep #%u lid=%s gicd_armed=%u rd=0x%x\n",
                 gWillSleepCnt, gLidClosedAtSleep ? "closed" : "open", gArmedGicd, gSpiAttachRd);
         printf("[JINGHU_SLEEP] WillSleep #%u lid=%s gicd_armed=%u\n",
                gWillSleepCnt, gLidClosedAtSleep ? "closed" : "open", gArmedGicd);
         break;
+    }
 
     case kIOMessageSystemWillNotSleep:
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
         restoreGpio0Irqs();
-        if (&jinghu_backlight_set_lid_blank != nullptr) jinghu_backlight_set_lid_blank(0u);
+        if (gBlankedBySleep && !gLidClosedAtSleep && &sheng_backlight_display != nullptr) {
+            sheng_backlight_display(true);
+        }
+        gBlankedBySleep = 0u;
         if (&sheng_wifi_awdl_radio_power != nullptr) sheng_wifi_awdl_radio_power(1);
         printf("[JINGHU_SLEEP] WillNotSleep (aborted)\n");
         break;
@@ -442,20 +456,22 @@ static IOReturn sleepWakeCb(void *, void *, natural_t message, IOService *, void
     case kIOMessageSystemWillPowerOn:
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
         restoreGpio0Irqs();
-        if (&jinghu_backlight_set_lid_blank != nullptr) jinghu_backlight_set_lid_blank(0u);
         if (&sheng_wifi_awdl_radio_power != nullptr) sheng_wifi_awdl_radio_power(1);
-        if (root && gWakeSrc != WakeNone) {
-            const char *wn = wakeSrcName(gWakeSrc, 0u);
-            root->claimSystemWakeEvent(root, 0x00000001u, wn);
-            root->requestUserActive(root, wn);
+        if (gWakeSrc == WakePower || gWakeSrc == WakeLid || gWakeSrc == WakeFp) {
+            if (&jinghu_backlight_set_lid_blank != nullptr) jinghu_backlight_set_lid_blank(0u);
+            if (root) {
+                const char *wn = wakeSrcName(gWakeSrc, 0u);
+                root->claimSystemWakeEvent(root, 0x00000001u, wn);
+                root->requestUserActive(root, wn);
+            }
         }
         break;
 
     case kIOMessageSystemHasPoweredOn: {
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
         gHasWokenCnt = gHasWokenCnt + 1u;
+        gBlankedBySleep = 0u;
         restoreGpio0Irqs();
-        if (&jinghu_backlight_set_lid_blank != nullptr) jinghu_backlight_set_lid_blank(0u);
         if (&sheng_wifi_awdl_radio_power != nullptr) sheng_wifi_awdl_radio_power(1);
         uint32_t entries = 0u, phase = 0u, intid = 0u, reason = 0u, cpuFail = 0u, unarmed = 0u, spurious = 0u;
         uint64_t asleepMs = 0ULL;
@@ -469,11 +485,16 @@ static IOReturn sleepWakeCb(void *, void *, natural_t message, IOService *, void
             spurious = armcpu_sleep_stats.spurious;
             asleepMs = ticksToMs(armcpu_sleep_stats.asleep_ticks);
         }
+        const uint32_t consumedWake = gWakeSrc;
+        gWakeSrc = WakeNone;
         printf("[JINGHU_SLEEP] HasPoweredOn #%u by=%s intid=%u asleep=%llums entries=%u phase=%u cpu_off_fail=%u unarmed=%u spurious=%u\n",
-               gHasWokenCnt, wakeSrcName(gWakeSrc, reason), intid,
+               gHasWokenCnt, wakeSrcName(consumedWake, reason), intid,
                static_cast<unsigned long long>(asleepMs), entries, phase, cpuFail, unarmed, spurious);
-        if (root) {
-            root->requestUserActive(root, wakeSrcName(gWakeSrc, reason));
+        if (consumedWake == WakePower || consumedWake == WakeLid || consumedWake == WakeFp) {
+            if (&jinghu_backlight_set_lid_blank != nullptr) jinghu_backlight_set_lid_blank(0u);
+            if (root) {
+                root->requestUserActive(root, wakeSrcName(consumedWake, reason));
+            }
         }
         break;
     }

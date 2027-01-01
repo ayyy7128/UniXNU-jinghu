@@ -25,6 +25,7 @@ volatile uint64_t violin_ram_overlay_cap_rejects = 0;
 volatile uint32_t violin_ram_overlay_opened = 0;
 
 unsigned xring_ufs_data_store_mode(void);
+uint64_t xring_ufs_data_store_avail_blocks(void);
 int xring_ufs_data_store_open(uint64_t blocks, uint64_t *first_lba, const char **why);
 int xring_ufs_data_store_read(uint64_t block, uint32_t count, void *dst);
 int xring_ufs_data_store_write(uint64_t block, uint32_t count, const void *src);
@@ -33,6 +34,7 @@ int xring_ufs_data_store_sync(void);
 unsigned xring_ufs_data_store_gpt_check(void);
 
 unsigned native_ufs_store_mode(void);
+uint64_t native_ufs_store_avail_blocks(void);
 int native_ufs_store_open(uint64_t blocks, uint64_t *first_lba, const char **why);
 int native_ufs_store_read(uint64_t block, uint32_t count, void *dst);
 int native_ufs_store_write(uint64_t block, uint32_t count, const void *src);
@@ -101,6 +103,14 @@ unsigned native_ufs_store_mode(void)
         return ufsMode;
     }
     return overlayEnabled() ? 2U : 0U;
+}
+
+uint64_t native_ufs_store_avail_blocks(void)
+{
+    if (useUfsDataStore()) {
+        return xring_ufs_data_store_avail_blocks();
+    }
+    return 0ULL;
 }
 
 int native_ufs_store_open(uint64_t blocks, uint64_t *first_lba, const char **why)

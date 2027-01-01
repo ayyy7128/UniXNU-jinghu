@@ -1,0 +1,841 @@
+diff --git a/DirectDisk.h b/DirectDisk.h
+index be03abd..674fd47 100644
+--- a/DirectDisk.h
++++ b/DirectDisk.h
+@@ -1,24 +1,24 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ #pragma once
+-// I/O for a Data disk whose changed pages live only in the store window (PersistOverlay.h), not in RAM. The seed (the sparse disk) stays the
+-// immutable base for pages the window does not hold: a page whose bit is set is read from the window, any other page from the seed (or zero).
+-// Writes always go to the window, durably, before they are reported done; the seed is never modified.
+-//   Buf: uint64_t read(uint64_t at, void *p, uint64_t n)        bytes of the request buffer (the data of a write)
+-//        uint64_t copy(uint64_t at, const void *p, uint64_t n)  bytes into the request buffer (the data of a read)
+-//   Store: bool read(block, count, dst); bool write(block, count, src)   (PersistOverlay.h's Ops)
+-// `stage` is stagePages * 4096 bytes, owned by this call. Returns the bytes completed; *storeError is set when the store refused or
+-// failed (a short copy by the buffer is not a store error).
+-// Concurrency: reads need no lock. A write writes its pages, then calls commit(index, count), which must run Overlay::commitRun
+-// serialized against every other commit and flush; the caller also keeps writes to the same pages from overlapping (a partial page
+-// is read, merged and written back). The form without `commit` commits directly, for a caller that serializes all I/O.
++// I/O on a seeded persistent disk directly through its store window: changed pages live in the store, never in RAM, and unchanged
++// pages are read from the seed (the loader's packed image). The store is accessed only in runs of at most stagePages 4096-byte pages,
++// through caller-supplied staging space.
++//
++// Seed:  uint64_t bytes; const uint8_t *find(uint64_t page) const;   (null means a zero page)
++// Store: bool read(uint64_t block, uint32_t count, void *dst); bool write(uint64_t block, uint32_t count, const void *src);
++// Buf:   uint64_t copy(uint64_t at, const void *src, uint64_t n); uint64_t read(uint64_t at, void *dst, uint64_t n);
++//
++// Caller serializes writes to overlapping page ranges and calls `commit(index, count)` serialized against other commits and flush;
++// reads need no lock against writes to other pages. A write reports what it made durable (with write back, what reached the store
++// before commit); *storeError is set on a store I/O failure.
+ #include "SparseDisk.h"
+ #include "SeedDisk.h"
+ #include "PersistOverlay.h"
+ 
+-// Long changed runs of a read fan out over extra stage buffers (each stagePages pages): when the Store has
+-// `bool readv(const DirectRun *runs, unsigned count)`, a run that fills the stage and is followed by more changed pages goes out together
+-// with up to `extraCount` (at most kDirectMaxExtra) further runs in one call, which ShengUfs keeps in flight together, and the runs are
+-// then copied in order. Without readv or extra stages every run is read on its own.
++// Optional multi-run read on Store: `bool readv(const DirectRun *runs, unsigned count)`. When a read spans more than stagePages
++// present pages and the caller supplies `extra` stage buffers (each stagePages * 4096 bytes), directDiskIO batches up to
++// 1 + extraCount runs in one call, which ShengUfs keeps in flight together, and the runs are then copied in order.
++// Without readv or extra stages every run is read on its own.
+ struct DirectRun { uint64_t block; uint32_t count; uint8_t *dst; };
+ static constexpr unsigned kDirectMaxExtra = 7;
+ template<class T> struct DirectHasReadv {
+@@ -43,18 +43,18 @@ static uint64_t directDiskIO(const Seed &seed, persist::Overlay &ov, Store &stor
+     if (!write) {
+       if (ov.has(index)) {
+         uint32_t n = 1;
+-        while (n < stagePages && index + n <= lastIndex && ov.has(index + n)) ++n;
++        while (n < stagePages && index + n <= lastIndex && ov.sameSegment(index, index + n) && ov.has(index + n)) ++n;
+         if constexpr (DirectHasReadv<Store>::value) {
+           if (extra && extraCount && n == stagePages && index + n <= lastIndex && ov.has(index + n)) {
+             const unsigned most = 1 + (extraCount < kDirectMaxExtra ? extraCount : kDirectMaxExtra);
+             DirectRun runs[1 + kDirectMaxExtra];
+             unsigned count = 0;
+             uint64_t next = index + n;
+-            runs[count++] = {persist::pageBlock(ov.pages, index), n, stage};
++            runs[count++] = {ov.pageBlock(index), n, stage};
+             while (count < most && next <= lastIndex && ov.has(next)) {
+               uint32_t m = 1;
+-              while (m < stagePages && next + m <= lastIndex && ov.has(next + m)) ++m;
+-              runs[count] = {persist::pageBlock(ov.pages, next), m, extra[count - 1]};
++              while (m < stagePages && next + m <= lastIndex && ov.sameSegment(next, next + m) && ov.has(next + m)) ++m;
++              runs[count] = {ov.pageBlock(next), m, extra[count - 1]};
+               ++count;
+               next += m;
+             }
+@@ -72,7 +72,7 @@ static uint64_t directDiskIO(const Seed &seed, persist::Overlay &ov, Store &stor
+             continue;
+           }
+         }
+-        if (!store.read(persist::pageBlock(ov.pages, index), n, stage)) { *storeError = true; break; }
++        if (!store.read(ov.pageBlock(index), n, stage)) { *storeError = true; break; }
+         uint64_t avail = (uint64_t) n * 4096 - skip;
+         if (avail > length - done) avail = length - done;
+         uint64_t got = buf.copy(done, stage + skip, avail);
+@@ -88,9 +88,9 @@ static uint64_t directDiskIO(const Seed &seed, persist::Overlay &ov, Store &stor
+       if (got != n) break;
+       continue;
+     }
+-    if (skip == 0 && length - done >= 4096) {          // whole pages: one run, one durable commit
++    if (skip == 0 && length - done >= 4096) {          // whole pages: one contiguous same-segment run, one durable commit
+       uint32_t n = 0;
+-      while (n < stagePages && (uint64_t) (n + 1) * 4096 <= length - done) ++n;
++      while (n < stagePages && (uint64_t) (n + 1) * 4096 <= length - done && ov.sameSegment(index, index + n)) ++n;
+       if (buf.read(done, stage, (uint64_t) n * 4096) != (uint64_t) n * 4096) break;
+       if (!ov.writePages(store, index, n, stage) || !commit(index, n)) { *storeError = true; break; }
+       done += (uint64_t) n * 4096;
+@@ -99,7 +99,7 @@ static uint64_t directDiskIO(const Seed &seed, persist::Overlay &ov, Store &stor
+     uint64_t n = 4096 - skip;                           // part of a page: read, merge, write back
+     if (n > length - done) n = length - done;
+     if (ov.has(index)) {
+-      if (!store.read(persist::pageBlock(ov.pages, index), 1, stage)) { *storeError = true; break; }
++      if (!store.read(ov.pageBlock(index), 1, stage)) { *storeError = true; break; }
+     } else {
+       const uint8_t *page = seed.find(index);
+       memcpy(stage, page ? page : zero, 4096);
+diff --git a/NativeRamBlock.cpp b/NativeRamBlock.cpp
+index 1e6c5cf..8a7d5d9 100644
+--- a/NativeRamBlock.cpp
++++ b/NativeRamBlock.cpp
+@@ -40,6 +40,7 @@ uint8_t native_ram_block_seed_sha256[32];
+ // Optional persistence of the changed pages through a board-provided store window (see PersistOverlay.h). All weak: a build
+ // without the provider keeps the volatile disk.
+ unsigned native_ufs_store_mode(void) __attribute__((weak_import));
++uint64_t native_ufs_store_avail_blocks(void) __attribute__((weak_import));
+ int native_ufs_store_open(uint64_t, uint64_t *, const char **) __attribute__((weak_import));
+ int native_ufs_store_read(uint64_t, uint32_t, void *) __attribute__((weak_import));
+ // Several runs of the store window at once (ShengUfs keeps them in flight together); its layout is ShengUfs's NativeUfsStoreRun.
+@@ -82,6 +83,7 @@ class NativeRamBlock : public IOBlockStorageDevice {
+   uint8_t seedHash[32] = {};
+   persist::Overlay overlay;
+   uint8_t *overlayBits = nullptr, *stage = nullptr;   // stage: kStagePages pages, one write or read run
++  uint64_t overlayBitsBytes = 0;
+   static constexpr uint32_t kStagePages = 64;
+   // Direct mode runs requests concurrently; only a request's own state is unshared:
+   //  - a staging buffer from the pool (stage is its first entry), taken for the request;
+@@ -248,22 +250,43 @@ public:
+     unsigned mode = &native_ufs_store_mode ? native_ufs_store_mode() : 0;
+     if (mode && (sparse.pages || isBig) && &native_ufs_store_open && &native_ufs_store_read && &native_ufs_store_write &&
+         &native_ufs_store_sync && &native_ufs_store_gpt_check) {
+-      uint64_t pages = (isBig ? big.bytes : sparse.bytes) / 4096, first = 0;
++      uint64_t seedPages = (isBig ? big.bytes : sparse.bytes) / 4096, first = 0;
++      uint64_t availBlocks = &native_ufs_store_avail_blocks ? native_ufs_store_avail_blocks() : 0ULL;
++      uint64_t minBlocks = persist::windowBlocks(seedPages);
++      uint64_t openBlocks = (availBlocks > minBlocks) ? availBlocks : minBlocks;
+       const char *why = "";
+-      native_data_persist_pages = pages;
++      native_data_persist_pages = seedPages;
+       native_data_persist_gpt = native_ufs_store_gpt_check();
+-      if (!native_ufs_store_open(persist::windowBlocks(pages), &first, &why)) {
++      if (!native_ufs_store_open(openBlocks, &first, &why)) {
+         native_data_persist_state = 4;
+         IOLog("NativeRamBlock: persistent store refused: %s\n", why);
+       } else {
+         native_data_persist_first_lba = first;
+-        uint64_t bb = persist::bitmapBlocks(pages);
+-        overlayBits = static_cast<uint8_t *>(IOMallocZero(bb * persist::kBlock));
+-        stage = static_cast<uint8_t *>(IOMallocZero(kStagePages * persist::kBlock));
+         StoreOps ops;
+-        persist::Open result = overlayBits && stage ? overlay.open(ops, pages, seedHash, mode == 1, overlayBits, discardRequested())
+-                                                          : persist::Open::Failed;
++        persist::OpenPlan plan {};
++        bool planOk = persist::Overlay::planOpen(ops, seedPages, seedHash, openBlocks, mode == 1, discardRequested(), &plan);
++        uint64_t bb = planOk ? plan.totalBitBlocks : persist::bitmapBlocks(seedPages);
++        overlayBitsBytes = bb * persist::kBlock;
++        overlayBits = static_cast<uint8_t *>(IOMallocZero(overlayBitsBytes));
++        stage = static_cast<uint8_t *>(IOMallocZero(kStagePages * persist::kBlock));
++        persist::Open result = (planOk && overlayBits && stage)
++                                   ? overlay.openPlanned(ops, plan, seedHash, mode == 1, overlayBits)
++                                   : persist::Open::Failed;
+         native_data_persist_header = static_cast<uint32_t>(overlay.header);
++        if (overlay.active && overlay.pages > seedPages) {
++          const uint64_t expandedBytes = overlay.pages * 4096ULL;
++          capacity = overlay.pages * 8ULL;
++          native_ram_block_bytes = expandedBytes;
++          native_data_persist_pages = overlay.pages;
++          if (isBig) big.bytes = expandedBytes;
++          sparse.bytes = expandedBytes;
++          IOLog("NativeRamBlock: SHNGDATA v%u dynamic capacity=%llu MiB (base=%llu MiB, ext_bits=%llu, upgraded=%u)\n",
++                overlay.version,
++                static_cast<unsigned long long>(overlay.pages >> 8),
++                static_cast<unsigned long long>(overlay.basePages >> 8),
++                static_cast<unsigned long long>(overlay.extBitBlocks),
++                overlay.upgradedInPlace ? 1u : 0u);
++        }
+         if (result == persist::Open::Failed) {
+           native_data_persist_state = 4;
+           overlay.active = false;
+@@ -309,7 +332,7 @@ public:
+         }
+         // Direct and read-write: write back when the store offers cached writes and data-fua=1 does not ask for write through.
+         if (direct && overlay.active && !overlay.readOnly && &native_ufs_store_write_cached && !fuaRequested()) {
+-          dirtyBytes = persist::bitmapBlocks(pages);
++          dirtyBytes = overlay.totalBitBlocks;
+           dirtyBits = static_cast<uint8_t *>(IOMallocZero(dirtyBytes));
+           flushCall = dirtyBits ? thread_call_allocate(flushTimer, this) : nullptr;
+           if (dirtyBits && flushCall) {
+@@ -468,6 +491,10 @@ bool NativeRamBlock::start(IOService *provider)
+   for (const auto &limit : kLimits) {
+     if (OSNumber *number = OSNumber::withNumber(limit.value, 64)) { setProperty(limit.key, number); number->release(); }
+   }
++  if (&native_ufs_store_mode && native_ufs_store_mode() == 2 &&
++      &native_ufs_store_avail_blocks && native_ufs_store_avail_blocks() > 0) {
++    attachStore();
++  }
+   online = true;
+   native_ram_block_ready = 1;
+   registerService();
+@@ -656,7 +683,7 @@ void NativeRamBlock::free()
+ {
+   if (flushCall) { thread_call_cancel_wait(flushCall); thread_call_free(flushCall); flushCall = nullptr; }
+   if (dirtyBits) { IOFree(dirtyBits, dirtyBytes); dirtyBits = nullptr; dirtyBytes = 0; overlay.dirty = nullptr; }
+-  if (overlayBits) { IOFree(overlayBits, persist::bitmapBlocks(sparse.bytes / 4096) * persist::kBlock); overlayBits = nullptr; }
++  if (overlayBits) { IOFree(overlayBits, overlayBitsBytes); overlayBits = nullptr; overlayBitsBytes = 0; }
+   for (unsigned k = 1; k < stageCount; ++k) { IOFree(stagePool[k], kStagePages * persist::kBlock); stagePool[k] = nullptr; }
+   stageCount = 0;
+   if (stage) { IOFree(stage, kStagePages * persist::kBlock); stage = nullptr; }
+diff --git a/PersistOverlay.h b/PersistOverlay.h
+index 8f6126a..5544c8c 100644
+--- a/PersistOverlay.h
++++ b/PersistOverlay.h
+@@ -3,31 +3,53 @@
+ // Persistent overlay over a seeded sparse disk. The seed (the packed RAM disk the loader provides) stays the immutable base; the
+ // pages a running system changes are stored in a window of 4096-byte blocks on some other medium and put back on the next boot.
+ //
+-// Window layout (block = 4096 bytes, all integers little endian):
++// SHNGDATA v1 window layout (block = 4096 bytes, all integers little endian):
+ //   block 0                 header: "SHNGDATA", version 1, header bytes 64, page count, SHA-256 of the seed, generation (32 bit), crc32
+-//   blocks 1 .. B           presence bitmap, one bit per page of the disk, B = ceil(pages / 32768)
+-//   blocks B+1 .. B+pages   page i at B+1+i, valid only when its bit is set
++//   blocks 1 .. B1          presence bitmap, one bit per page of the disk, B1 = ceil(pages / 32768)
++//   blocks B1+1 .. B1+P1    page i at B1+1+i, valid only when its bit is set
++//
++// SHNGDATA v2 window layout (dynamic capacity & zero-migration lossless in-place v1 -> v2 expansion):
++//   block 0                 header (96 bytes):
++//                             [0..8)   "SHNGDATA"
++//                             [8..12)  version = 2
++//                             [12..16) header_bytes = 96
++//                             [16..24) total_pages (P_total >= base_pages >= seed_pages)
++//                             [24..56) seed SHA-256 (32 bytes, immutable seed identity)
++//                             [56..60) generation (32 bit)
++//                             [60..68) base_pages (P1)
++//                             [68..76) base_bitmap_blocks (B1 = ceil(P1 / 32768))
++//                             [76..84) ext_bitmap_lba (0 if P_total == P1, else 1 + B1 + P1)
++//                             [84..92) ext_bitmap_blocks (B2 = ceil((P_total - P1) / 32768), 0 if P_total == P1)
++//                             [92..96) crc32(block[0..92))
++//   blocks 1 .. B1                      segment-1 presence bitmap for pages [0 .. P1-1]
++//   blocks 1+B1 .. B1+P1                segment-1 data pages [0 .. P1-1] (IDENTICAL LBA to v1 -> ZERO bytes moved on upgrade!)
++//   blocks ext_bitmap_lba .. +B2-1      segment-2 presence bitmap for pages [P1 .. P_total-1] (if B2 > 0)
++//   blocks ext_bitmap_lba+B2 .. end     segment-2 data pages [P1 .. P_total-1] (if B2 > 0)
++//
++// Crash-consistency invariant for v1 -> v2 upgrade:
++//   1. Validate existing segment-1 bitmap before writing a single sector.
++//   2. Zero segment-2 bitmap blocks [ext_bitmap_lba .. ext_bitmap_lba+B2-1] and sync().
++//      (If power is lost here, block 0 is still an intact v1 header and all user data is untouched.)
++//   3. Atomically write block 0 with the v2 header and sync().
++//
+ // Two write modes; in both a bit on the medium never promises a page that did not reach the medium.
+-// Write through (dirty == nullptr): write() returns only when the blocks are on the medium (the UFS store uses WRITE(10) with FUA). A
+-// run of pages is written first and the bitmap blocks that gained a bit after it, both before the caller's write completes, so a page
+-// the system was told is written is never lost to a crash.
+-// Write back (dirty set): write() may leave the blocks in the medium's volatile cache, as a disk with a write cache does. A run of
+-// pages is written and its new bits are set in memory only; their bitmap blocks are marked in `dirty`. flush() (the disk's
+-// synchronize) makes the pages durable (sync), then writes the marked bitmap blocks, then makes those durable (sync). A crash before a
+-// flush may lose the writes since the previous one, never the order: a page whose bit did not reach the medium is read from the seed.
+-// An overwrite of a page whose bit is set changes only that page.
+-// An overlay is only ever applied on top of the exact seed it was made against. A window that holds no overlay of this seed (blank,
+-// damaged, or made against another seed or size) is made anew only when the caller asks for it (`reset`: the boot menu's Install and
+-// boot); otherwise it is left as it is (Kept) and the disk runs from the seed alone, so no boot replaces a user's Data by itself.
++// Write through (dirty == nullptr): write() returns only when the blocks are on the medium (the UFS store uses WRITE(10) with FUA).
++// Write back (dirty set): write() may leave the blocks in the medium's volatile cache; flush() syncs data, writes dirty bitmap blocks,
++// then syncs bitmap blocks.
+ //
+ // Ops: bool read(uint64_t block, uint32_t count, void *dst); bool write(uint64_t block, uint32_t count, const void *src);
+-//      bool sync();   (blocks are relative to the window; sync is only used while the header is made)
++//      bool sync();   (blocks are relative to the window)
+ #include <stdint.h>
+ #include <string.h>
+ 
+ namespace persist {
+ constexpr uint32_t kBlock = 4096;
+ constexpr uint32_t kHeaderBytes = 64;
++constexpr uint32_t kHeaderV2Bytes = 96;
++constexpr uint64_t kBitsPerBlock = 8ULL * kBlock;    // 32768 pages per 4 KiB bitmap block
++constexpr uint64_t kAlignPages = 1024ULL;            // 4 MiB page-count alignment
++constexpr uint64_t kMinExpandPages = 262144ULL;      // >= 1 GiB free headroom required to trigger v1->v2 upgrade
++constexpr uint64_t kMaxPages = 0xFFFFFF00ULL;        // stays cleanly inside 32-bit UFS LBA addressing
+ 
+ inline uint32_t crc32 (const uint8_t *data, size_t bytes)
+ {
+@@ -43,10 +65,52 @@ inline void put64 (uint8_t *p, uint64_t v) { for (int i = 0; i < 8; ++i) p[i] =
+ inline uint32_t get32 (const uint8_t *p) { uint32_t v = 0; for (int i = 3; i >= 0; --i) v = (v << 8) | p[i]; return v; }
+ inline uint64_t get64 (const uint8_t *p) { uint64_t v = 0; for (int i = 7; i >= 0; --i) v = (v << 8) | p[i]; return v; }
+ 
+-inline uint64_t bitmapBlocks (uint64_t pages) { return (pages + 8ULL * kBlock - 1) / (8ULL * kBlock); }
++inline uint64_t bitmapBlocks (uint64_t pages) { return pages ? ((pages + kBitsPerBlock - 1) / kBitsPerBlock) : 0ULL; }
+ inline uint64_t windowBlocks (uint64_t pages) { return 1 + bitmapBlocks (pages) + pages; }
+ inline uint64_t pageBlock (uint64_t pages, uint64_t index) { return 1 + bitmapBlocks (pages) + index; }
+ 
++inline uint64_t windowBlocksV2 (uint64_t basePages, uint64_t extPages)
++{
++  return 1ULL + bitmapBlocks (basePages) + basePages + bitmapBlocks (extPages) + extPages;
++}
++
++inline uint64_t maxSingleSegmentPages (uint64_t availBlocks, uint64_t minPages)
++{
++  if (availBlocks <= 1ULL) return 0ULL;
++  uint64_t cap = availBlocks - 1ULL;
++  uint64_t p = cap > bitmapBlocks (cap) ? (cap - bitmapBlocks (cap)) : 0ULL;
++  if (p > kMaxPages) p = kMaxPages;
++  while (p > 0ULL && windowBlocks (p) > availBlocks) --p;
++  if (p > minPages) {
++    uint64_t aligned = (p / kAlignPages) * kAlignPages;
++    if (aligned >= minPages) p = aligned;
++  }
++  return p;
++}
++
++inline uint64_t maxExtPagesForUpgrade (uint64_t basePages, uint64_t availBlocks, uint64_t alignPages = kAlignPages)
++{
++  const uint64_t used1 = windowBlocks (basePages);
++  if (availBlocks <= used1) return 0ULL;
++  const uint64_t rem = availBlocks - used1;
++  uint64_t ext = rem > bitmapBlocks (rem) ? (rem - bitmapBlocks (rem)) : 0ULL;
++  if (basePages >= kMaxPages) return 0ULL;
++  if (ext > kMaxPages - basePages) ext = kMaxPages - basePages;
++  while (ext > 0ULL && (bitmapBlocks (ext) + ext) > rem) --ext;
++  if (alignPages > 1ULL) ext = (ext / alignPages) * alignPages;
++  return ext;
++}
++
++struct HeaderInfo {
++  uint32_t version = 0;
++  uint64_t totalPages = 0;
++  uint64_t basePages = 0;
++  uint64_t baseBitBlocks = 0;
++  uint64_t extBitLba = 0;
++  uint64_t extBitBlocks = 0;
++  uint64_t generation = 0;
++};
++
+ inline void encodeHeader (uint8_t block[kBlock], uint64_t pages, const uint8_t seed[32], uint64_t generation)
+ {
+   memset (block, 0, kBlock);
+@@ -59,6 +123,24 @@ inline void encodeHeader (uint8_t block[kBlock], uint64_t pages, const uint8_t s
+   // The CRC covers the first 60 bytes (the generation included); bytes 60..63 hold it.
+   put32 (block + 60, crc32 (block, 60));
+ }
++
++inline void encodeHeaderV2 (uint8_t block[kBlock], const HeaderInfo &info, const uint8_t seed[32])
++{
++  memset (block, 0, kBlock);
++  memcpy (block, "SHNGDATA", 8);
++  put32 (block + 8, 2);
++  put32 (block + 12, kHeaderV2Bytes);
++  put64 (block + 16, info.totalPages);
++  memcpy (block + 24, seed, 32);
++  put32 (block + 56, uint32_t (info.generation));
++  put64 (block + 60, info.basePages);
++  put64 (block + 68, info.baseBitBlocks);
++  put64 (block + 76, info.extBitLba);
++  put64 (block + 84, info.extBitBlocks);
++  put32 (block + 92, crc32 (block, 92));
++}
++
++// Legacy v1-only check (preserved for compatibility):
+ // 0 valid and for this seed; 1 blank or foreign (no magic); 2 damaged (CRC, version, size); 3 valid but for another seed/size.
+ inline int checkHeader (const uint8_t block[kBlock], uint64_t pages, const uint8_t seed[32], uint64_t *generation)
+ {
+@@ -69,130 +151,433 @@ inline int checkHeader (const uint8_t block[kBlock], uint64_t pages, const uint8
+   return 0;
+ }
+ 
++// Universal v1 + v2 header check:
++// 0 valid (v1 or v2) for this seed and fits in availBlocks; 1 blank/foreign; 2 damaged/out-of-bounds; 3 valid for another seed/size.
++inline int checkHeaderAny (const uint8_t block[kBlock], uint64_t seedPages, const uint8_t seed[32],
++                           uint64_t availBlocks, HeaderInfo *out)
++{
++  if (out) *out = HeaderInfo {};
++  if (memcmp (block, "SHNGDATA", 8)) return 1;
++  const uint32_t ver = get32 (block + 8);
++  const uint32_t hbytes = get32 (block + 12);
++  if (ver == 1) {
++    if (hbytes != kHeaderBytes || get32 (block + 60) != crc32 (block, 60)) return 2;
++    const uint64_t p = get64 (block + 16);
++    const uint64_t gen = get32 (block + 56);
++    if (out) {
++      out->version = 1;
++      out->totalPages = p;
++      out->basePages = p;
++      out->baseBitBlocks = bitmapBlocks (p);
++      out->extBitLba = 0;
++      out->extBitBlocks = 0;
++      out->generation = gen;
++    }
++    if (!p || p > kMaxPages || windowBlocks (p) > availBlocks) return 2;
++    if (p != seedPages || memcmp (block + 24, seed, 32)) return 3;
++    return 0;
++  }
++  if (ver == 2) {
++    if (hbytes != kHeaderV2Bytes || get32 (block + 92) != crc32 (block, 92)) return 2;
++    HeaderInfo info {};
++    info.version = 2;
++    info.totalPages = get64 (block + 16);
++    info.generation = get32 (block + 56);
++    info.basePages = get64 (block + 60);
++    info.baseBitBlocks = get64 (block + 68);
++    info.extBitLba = get64 (block + 76);
++    info.extBitBlocks = get64 (block + 84);
++    if (!info.basePages || info.totalPages < info.basePages || info.totalPages > kMaxPages) return 2;
++    if (info.baseBitBlocks != bitmapBlocks (info.basePages)) return 2;
++    const uint64_t extPages = info.totalPages - info.basePages;
++    if (extPages == 0ULL) {
++      if (info.extBitLba != 0ULL || info.extBitBlocks != 0ULL) return 2;
++    } else {
++      if (info.extBitLba != windowBlocks (info.basePages)) return 2;
++      if (info.extBitBlocks != bitmapBlocks (extPages)) return 2;
++    }
++    const uint64_t needBlocks = 1ULL + info.baseBitBlocks + info.extBitBlocks + info.totalPages;
++    if (needBlocks > availBlocks) return 2;
++    if (out) *out = info;
++    if (info.basePages < seedPages || memcmp (block + 24, seed, 32)) return 3;
++    return 0;
++  }
++  return 2;
++}
++
+ // Resumed: this seed's overlay, applied. Fresh: made anew (reset asked). Blank: read only, nothing applied. Kept: no overlay of this
+ // seed and no reset asked, the window untouched. Failed: an I/O or format error.
+ enum class Open { Resumed, Fresh, Blank, Kept, Failed };
+ 
++struct OpenPlan {
++  int header = -1;
++  uint32_t targetVersion = 1;
++  uint64_t totalPages = 0;
++  uint64_t basePages = 0;
++  uint64_t baseBitBlocks = 0;
++  uint64_t extBitLba = 0;
++  uint64_t extBitBlocks = 0;
++  uint64_t totalBitBlocks = 0;
++  uint64_t generation = 0;
++  bool validResume = false;
++  bool doUpgrade = false;
++  bool doFresh = false;
++};
++
+ struct Overlay {
+   uint64_t pages = 0, generation = 0, present = 0;
+-  uint8_t *bitmap = nullptr;       // bitmapBlocks(pages) * kBlock bytes, owned by the caller
+-  uint8_t *dirty = nullptr;        // write back: bitmapBlocks(pages) bytes, owned by the caller, 1 = block gained a bit since the last flush
++  uint64_t basePages = 0, baseBitBlocks = 0, extBitLba = 0, extBitBlocks = 0, totalBitBlocks = 0;
++  uint32_t version = 1;
++  bool upgradedInPlace = false;
++  uint8_t *bitmap = nullptr;       // totalBitBlocks * kBlock bytes, owned by the caller
++  uint8_t *dirty = nullptr;        // write back: totalBitBlocks bytes, owned by the caller, 1 = block gained a bit since the last flush
+   uint64_t dirtyBlocks = 0;        // marked entries of `dirty`
+   bool readOnly = true, active = false;
+   int header = -1;                 // checkHeader result at open
+ 
++  bool sameSegment (uint64_t a, uint64_t b) const { return (a < basePages) == (b < basePages); }
++
++  uint32_t maxContiguousRun (uint64_t index, uint32_t wanted) const
++  {
++    if (index < basePages && index + wanted > basePages) return static_cast<uint32_t> (basePages - index);
++    return wanted;
++  }
++
++  uint64_t pageBlock (uint64_t index) const
++  {
++    if (index < basePages) return 1ULL + baseBitBlocks + index;
++    return extBitLba + extBitBlocks + (index - basePages);
++  }
++
++  uint64_t bitmapBlockOf (uint64_t index) const
++  {
++    if (index < basePages) return index / kBitsPerBlock;
++    return baseBitBlocks + ((index - basePages) / kBitsPerBlock);
++  }
++
++  uint64_t bitmapBlockDiskLba (uint64_t b) const
++  {
++    if (b < baseBitBlocks) return 1ULL + b;
++    return extBitLba + (b - baseBitBlocks);
++  }
++
++  void bitOffset (uint64_t index, uint64_t *byteOff, uint8_t *mask) const
++  {
++    uint64_t b, bit;
++    if (index < basePages) {
++      b = index / kBitsPerBlock;
++      bit = index % kBitsPerBlock;
++    } else {
++      const uint64_t j = index - basePages;
++      b = baseBitBlocks + (j / kBitsPerBlock);
++      bit = j % kBitsPerBlock;
++    }
++    *byteOff = b * kBlock + (bit >> 3);
++    *mask = uint8_t (1u << (bit & 7u));
++  }
++
+   // Readers may test bits while a writer commits others (commitRun under the caller's lock), so bytes are read and set atomically.
+-  bool has (uint64_t i) const { return __atomic_load_n (&bitmap[i >> 3], __ATOMIC_ACQUIRE) >> (i & 7) & 1; }
++  bool has (uint64_t i) const
++  {
++    if (i >= pages) return false;
++    uint64_t off = 0;
++    uint8_t mask = 0;
++    bitOffset (i, &off, &mask);
++    return (__atomic_load_n (&bitmap[off], __ATOMIC_ACQUIRE) & mask) != 0;
++  }
+ 
+-  // `readOnly`: never write; a stale or blank window is reported (Blank) and left alone. Otherwise a window without this seed's
+-  // overlay is initialised only with `reset` (bitmap first, header last, so a tear leaves no valid header), and kept as it is
+-  // without (Kept). `reset` also drops this seed's own overlay.
+-  template <class Ops> Open open (Ops &ops, uint64_t pageCount, const uint8_t seed[32], bool ro, uint8_t *bits, bool reset = false)
++  static bool checkTrailingZeroBits (const uint8_t *segBits, uint64_t segPages, uint64_t segBitBlocks)
+   {
+-    pages = pageCount; bitmap = bits; readOnly = ro; present = 0; active = false;
+-    uint64_t bb = bitmapBlocks (pages);
+-    dirtyBlocks = 0;
+-    if (dirty) memset (dirty, 0, bb);
++    if (!segBitBlocks) return true;
++    const uint64_t rem = segPages % kBitsPerBlock;
++    if (rem == 0ULL) return true;
++    const uint8_t *lastBlk = segBits + (segBitBlocks - 1ULL) * kBlock;
++    const uint64_t firstByte = rem >> 3;
++    const unsigned firstBit = static_cast<unsigned> (rem & 7u);
++    if (firstBit != 0u) {
++      if ((lastBlk[firstByte] & uint8_t (~((1u << firstBit) - 1u))) != 0u) return false;
++    }
++    const uint64_t startFull = firstBit ? (firstByte + 1ULL) : firstByte;
++    for (uint64_t k = startFull; k < kBlock; ++k) {
++      if (lastBlk[k] != 0u) return false;
++    }
++    return true;
++  }
++
++  // Probe block 0 and compute exact bitmap allocation size & open/upgrade/fresh plan before caller allocates bitmap memory.
++  template <class Ops> static bool planOpen (Ops &ops, uint64_t seedPages, const uint8_t seed[32],
++                                             uint64_t availBlocks, bool ro, bool reset, OpenPlan *out,
++                                             uint64_t minExpandPages = kMinExpandPages,
++                                             uint64_t alignPages = kAlignPages)
++  {
++    if (!out || !seedPages) return false;
++    *out = OpenPlan {};
++    if (availBlocks == 0ULL) availBlocks = windowBlocks (seedPages);
+     uint8_t block[kBlock];
+-    if (!pages || !ops.read (0, 1, block)) return Open::Failed;
+-    header = checkHeader (block, pages, seed, &generation);
+-    if (header == 0 && reset && !ro) header = 3;   // the caller asked to start over: handled like a stale overlay
+-    if (header == 0) {
+-      for (uint64_t b = 0; b < bb; ++b) if (!ops.read (1 + b, 1, bitmap + b * kBlock)) return Open::Failed;
+-      // Bits past the last page must be clear, or the loader would read blocks outside the window.
+-      for (uint64_t i = pages; i < bb * 8ULL * kBlock; ++i) if (has (i)) return Open::Failed;
+-      for (uint64_t i = 0; i < pages; ++i) present += has (i);
++    if (!ops.read (0, 1, block)) return false;
++
++    HeaderInfo info {};
++    int hdr = checkHeaderAny (block, seedPages, seed, availBlocks, &info);
++    out->header = hdr;
++    out->generation = info.generation;
++    if (hdr == 0 && reset && !ro) hdr = 3;
++
++    if (hdr == 0) {
++      // Check if an existing v1 or single-segment v2 can be zero-migration upgraded in-place to use newly available space.
++      if (!ro && info.extBitBlocks == 0ULL) {
++        const uint64_t extPages = maxExtPagesForUpgrade (info.totalPages, availBlocks, alignPages);
++        if (extPages >= minExpandPages && extPages > 0ULL) {
++          out->doUpgrade = true;
++          out->targetVersion = 2;
++          out->basePages = info.totalPages;
++          out->baseBitBlocks = bitmapBlocks (info.totalPages);
++          out->extBitLba = windowBlocks (info.totalPages);
++          out->extBitBlocks = bitmapBlocks (extPages);
++          out->totalPages = info.totalPages + extPages;
++          out->totalBitBlocks = out->baseBitBlocks + out->extBitBlocks;
++          out->generation = info.generation + 1ULL;
++          return true;
++        }
++      }
++      out->validResume = true;
++      out->targetVersion = info.version;
++      out->totalPages = info.totalPages;
++      out->basePages = info.basePages;
++      out->baseBitBlocks = info.baseBitBlocks;
++      out->extBitLba = info.extBitLba;
++      out->extBitBlocks = info.extBitBlocks;
++      out->totalBitBlocks = info.baseBitBlocks + info.extBitBlocks;
++      out->generation = info.generation;
++      return true;
++    }
++
++    if (!ro && reset) {
++      uint64_t freshPages = maxSingleSegmentPages (availBlocks, seedPages);
++      if (freshPages < seedPages) return false;
++      const bool useV2 = (freshPages > seedPages);
++      out->doFresh = true;
++      out->targetVersion = useV2 ? 2u : 1u;
++      out->totalPages = freshPages;
++      out->basePages = freshPages;
++      out->baseBitBlocks = bitmapBlocks (freshPages);
++      out->extBitLba = 0;
++      out->extBitBlocks = 0;
++      out->totalBitBlocks = out->baseBitBlocks;
++      out->generation = (hdr == 3 || hdr == 2) ? (info.generation + 1ULL) : 1ULL;
++      return true;
++    }
++
++    // Blank (ro) or Kept (!reset): caller still gets seedPages geometry for diagnostics.
++    out->targetVersion = 1;
++    out->totalPages = seedPages;
++    out->basePages = seedPages;
++    out->baseBitBlocks = bitmapBlocks (seedPages);
++    out->totalBitBlocks = out->baseBitBlocks;
++    return true;
++  }
++
++  template <class Ops> Open openPlanned (Ops &ops, const OpenPlan &plan, const uint8_t seed[32], bool ro, uint8_t *bits)
++  {
++    pages = plan.totalPages;
++    basePages = plan.basePages;
++    baseBitBlocks = plan.baseBitBlocks;
++    extBitLba = plan.extBitLba;
++    extBitBlocks = plan.extBitBlocks;
++    totalBitBlocks = plan.totalBitBlocks;
++    version = plan.targetVersion;
++    generation = plan.generation;
++    header = plan.header;
++    bitmap = bits;
++    readOnly = ro;
++    present = 0;
++    active = false;
++    upgradedInPlace = false;
++    dirtyBlocks = 0;
++    if (!pages || !totalBitBlocks || !bitmap) return Open::Failed;
++    if (dirty) memset (dirty, 0, totalBitBlocks);
++
++    auto readBitmapRange = [&](uint64_t lba, uint64_t count, uint8_t *dst) -> bool {
++      constexpr uint32_t kChunk = 64u;
++      uint64_t done = 0;
++      while (done < count) {
++        uint32_t n = (count - done) > kChunk ? kChunk : static_cast<uint32_t> (count - done);
++        if (!ops.read (lba + done, n, dst + done * kBlock)) return false;
++        done += n;
++      }
++      return true;
++    };
++
++    if (plan.validResume) {
++      if (!readBitmapRange (1ULL, baseBitBlocks, bitmap)) return Open::Failed;
++      if (extBitBlocks > 0ULL && !readBitmapRange (extBitLba, extBitBlocks, bitmap + baseBitBlocks * kBlock)) return Open::Failed;
++      if (!checkTrailingZeroBits (bitmap, basePages, baseBitBlocks)) return Open::Failed;
++      if (extBitBlocks > 0ULL &&
++          !checkTrailingZeroBits (bitmap + baseBitBlocks * kBlock, pages - basePages, extBitBlocks)) {
++        return Open::Failed;
++      }
++      for (uint64_t b = 0; b < totalBitBlocks; ++b) {
++        const uint8_t *blk = bitmap + b * kBlock;
++        for (uint32_t k = 0; k < kBlock; ++k) present += static_cast<uint64_t> (__builtin_popcount (blk[k]));
++      }
++      active = true;
++      return Open::Resumed;
++    }
++
++    if (plan.doUpgrade) {
++      if (ro) return Open::Failed;
++      // Step 1: Load and validate existing segment-1 bitmap BEFORE touching a single flash block.
++      if (!readBitmapRange (1ULL, baseBitBlocks, bitmap)) return Open::Failed;
++      if (!checkTrailingZeroBits (bitmap, basePages, baseBitBlocks)) return Open::Failed;
++      // Step 2: Zero segment-2 bitmap in memory and flush to flash + sync() while block 0 is still intact v1!
++      uint8_t *extBits = bitmap + baseBitBlocks * kBlock;
++      memset (extBits, 0, extBitBlocks * kBlock);
++      if (!ops.write (extBitLba, static_cast<uint32_t> (extBitBlocks), extBits)) return Open::Failed;
++      if (!ops.sync ()) return Open::Failed;
++      // Step 3: Atomically commit SHNGDATA v2 header at block 0 + sync().
++      HeaderInfo h {};
++      h.version = 2;
++      h.totalPages = pages;
++      h.basePages = basePages;
++      h.baseBitBlocks = baseBitBlocks;
++      h.extBitLba = extBitLba;
++      h.extBitBlocks = extBitBlocks;
++      h.generation = generation;
++      uint8_t hdrBlock[kBlock];
++      encodeHeaderV2 (hdrBlock, h, seed);
++      if (!ops.write (0, 1, hdrBlock) || !ops.sync ()) return Open::Failed;
++      for (uint64_t b = 0; b < baseBitBlocks; ++b) {
++        const uint8_t *blk = bitmap + b * kBlock;
++        for (uint32_t k = 0; k < kBlock; ++k) present += static_cast<uint64_t> (__builtin_popcount (blk[k]));
++      }
++      upgradedInPlace = true;
+       active = true;
+       return Open::Resumed;
+     }
+-    memset (bitmap, 0, bb * kBlock);
++
++    memset (bitmap, 0, totalBitBlocks * kBlock);
+     if (ro) return Open::Blank;
+-    if (!reset) return Open::Kept;
+-    // The cleared bitmap goes out in one write (the store splits it into its largest transfers), not one command per block: a 210 GiB
+-    // disk has 1680 bitmap blocks, and that many forced-unit-access writes held the medium long enough for the root volumes that
+-    // share it to miss their publication deadline.
+-    if (!ops.write (1, static_cast<uint32_t> (bb), bitmap)) return Open::Failed;
++    if (!plan.doFresh) return Open::Kept;
++
++    // Fresh single-segment initialization (bitmap first, header last).
++    if (!ops.write (1ULL, static_cast<uint32_t> (baseBitBlocks), bitmap)) return Open::Failed;
+     if (!ops.sync ()) return Open::Failed;
+-    generation = (header == 3 || header == 2) ? generation + 1 : 1;
+-    encodeHeader (block, pages, seed, generation);
+-    if (!ops.write (0, 1, block) || !ops.sync ()) return Open::Failed;
++    uint8_t hdrBlock[kBlock];
++    if (version == 2u) {
++      HeaderInfo h {};
++      h.version = 2;
++      h.totalPages = pages;
++      h.basePages = basePages;
++      h.baseBitBlocks = baseBitBlocks;
++      h.extBitLba = 0;
++      h.extBitBlocks = 0;
++      h.generation = generation;
++      encodeHeaderV2 (hdrBlock, h, seed);
++    } else {
++      encodeHeader (hdrBlock, pages, seed, generation);
++    }
++    if (!ops.write (0, 1, hdrBlock) || !ops.sync ()) return Open::Failed;
+     active = true;
+     return Open::Fresh;
+   }
+ 
+-  // Calls load(index, page) for every present page, in order, reading runs of up to maxRun consecutive present pages with one
+-  // read into scratch (maxRun * kBlock bytes). Stops at the first failure.
++  // Legacy 6-arg open() preserved for backwards compatibility (fixed seedPages window).
++  template <class Ops> Open open (Ops &ops, uint64_t pageCount, const uint8_t seed[32], bool ro, uint8_t *bits, bool reset = false)
++  {
++    OpenPlan plan {};
++    if (!planOpen (ops, pageCount, seed, windowBlocks (pageCount), ro, reset, &plan)) return Open::Failed;
++    return openPlanned (ops, plan, seed, ro, bits);
++  }
++
++  // Calls load(index, page) for every present page, in order, reading runs of up to maxRun consecutive present pages within a
++  // single segment with one read into scratch (maxRun * kBlock bytes). Stops at the first failure.
+   template <class Ops, class Load> bool forEachPresent (Ops &ops, Load &load, uint8_t *scratch, uint32_t maxRun)
+   {
+     if (!maxRun) return false;
+     for (uint64_t i = 0; i < pages;) {
+       if (!has (i)) { ++i; continue; }
+       uint32_t n = 1;
+-      while (n < maxRun && i + n < pages && has (i + n)) ++n;
+-      if (!ops.read (pageBlock (pages, i), n, scratch)) return false;
++      while (n < maxRun && i + n < pages && sameSegment (i, i + n) && has (i + n)) ++n;
++      if (!ops.read (pageBlock (i), n, scratch)) return false;
+       for (uint32_t k = 0; k < n; ++k) if (!load (i + k, scratch + (uint64_t) k * kBlock)) return false;
+       i += n;
+     }
+     return true;
+   }
+ 
+-  // Writes `count` consecutive pages starting at `index` (count * kBlock bytes at data). Write through: then the bitmap blocks that
+-  // gained a bit. Write back: those blocks are only marked dirty for flush().
+-  // On false the run may be partly on the medium but no bit names a page that is not; the caller must stop using the overlay.
++  // Writes `count` consecutive pages starting at `index` (count * kBlock bytes at data).
+   template <class Ops> bool writeRun (Ops &ops, uint64_t index, uint32_t count, const void *data)
+   {
+     return writePages (ops, index, count, data) && commitRun (ops, index, count);
+   }
+ 
+-  // The two halves of writeRun, for callers that run writes concurrently: writePages needs no lock (it only writes the window's
+-  // page blocks); commitRun, after it, sets the bits and writes or marks their bitmap blocks, and must be serialized by the caller
+-  // (one commit at a time, and never during flush), so that bitmap blocks reach the medium in the order their bits were set.
++  // First half of writeRun: writes page blocks only (splits automatically if a caller ever spans basePages).
+   template <class Ops> bool writePages (Ops &ops, uint64_t index, uint32_t count, const void *data)
+   {
+     if (readOnly || !active || !count || index >= pages || count > pages - index) return false;
+-    return ops.write (pageBlock (pages, index), count, data);
++    const uint8_t *ptr = static_cast<const uint8_t *> (data);
++    while (count > 0u) {
++      const uint32_t chunk = maxContiguousRun (index, count);
++      if (!ops.write (pageBlock (index), chunk, ptr)) return false;
++      index += chunk;
++      count -= chunk;
++      ptr += static_cast<uint64_t> (chunk) * kBlock;
++    }
++    return true;
+   }
+ 
++  // Second half of writeRun: sets presence bits and writes (write-through) or marks (write-back) touched bitmap blocks.
+   template <class Ops> bool commitRun (Ops &ops, uint64_t index, uint32_t count)
+   {
+     if (readOnly || !active || !count || index >= pages || count > pages - index) return false;
+-    uint64_t firstBlock = ~0ULL, lastBlock = 0;
++    uint64_t lastTouched = ~0ULL;
++    uint64_t wtBlocks[4] = {};
++    unsigned wtCount = 0;
+     for (uint64_t i = index; i < index + count; ++i) {
+       if (has (i)) continue;
+-      uint64_t b = i / (8ULL * kBlock);
+-      if (firstBlock == ~0ULL) firstBlock = b;
+-      lastBlock = b;
++      uint64_t off = 0;
++      uint8_t mask = 0;
++      bitOffset (i, &off, &mask);
++      __atomic_fetch_or (&bitmap[off], mask, __ATOMIC_RELEASE);
++      ++present;
++      const uint64_t b = bitmapBlockOf (i);
++      if (b != lastTouched) {
++        lastTouched = b;
++        if (dirty) {
++          if (!dirty[b]) { dirty[b] = 1; ++dirtyBlocks; }
++        } else {
++          if (wtCount < 4u) {
++            wtBlocks[wtCount++] = b;
++          } else {
++            if (!ops.write (bitmapBlockDiskLba (b), 1, bitmap + b * kBlock)) return false;
++          }
++        }
++      }
+     }
+-    // Set the bits only after the pages are written; in write through the bitmap blocks follow before this call returns.
+-    for (uint64_t i = index; i < index + count; ++i)
+-      if (!has (i)) { __atomic_fetch_or (&bitmap[i >> 3], uint8_t (1 << (i & 7)), __ATOMIC_RELEASE); ++present; }
+-    if (firstBlock == ~0ULL) return true;
+-    if (dirty) {
+-      for (uint64_t b = firstBlock; b <= lastBlock; ++b) if (!dirty[b]) { dirty[b] = 1; ++dirtyBlocks; }
+-      return true;
++    if (!dirty) {
++      for (unsigned k = 0; k < wtCount; ++k) {
++        const uint64_t b = wtBlocks[k];
++        if (!ops.write (bitmapBlockDiskLba (b), 1, bitmap + b * kBlock)) return false;
++      }
+     }
+-    for (uint64_t b = firstBlock; b <= lastBlock; ++b) if (!ops.write (1 + b, 1, bitmap + b * kBlock)) return false;
+     return true;
+   }
+ 
+   // Write back: the disk's synchronize. The pages written so far reach the medium first, then the bitmap blocks that gained a bit,
+-  // then those. A crash anywhere in between leaves every bit on the medium naming a page that is there. *blocks: bitmap blocks
+-  // written. On false the caller must stop writing (the in-memory bitmap may be ahead of the medium).
++  // then those. A crash anywhere in between leaves every bit on the medium naming a page that is there.
+   template <class Ops> bool flush (Ops &ops, uint64_t *blocks = nullptr)
+   {
+     if (blocks) *blocks = 0;
+     if (readOnly || !active) return true;
+     if (!ops.sync ()) return false;
+     if (!dirty || !dirtyBlocks) return true;
+-    const uint64_t bb = bitmapBlocks (pages);
+     uint64_t written = 0;
+-    for (uint64_t b = 0; b < bb; ++b) {
++    for (uint64_t b = 0; b < totalBitBlocks; ++b) {
+       if (!dirty[b]) continue;
+-      if (!ops.write (1 + b, 1, bitmap + b * kBlock)) return false;
++      if (!ops.write (bitmapBlockDiskLba (b), 1, bitmap + b * kBlock)) return false;
+       ++written;
+     }
+     if (!ops.sync ()) return false;
+-    memset (dirty, 0, bb);
++    memset (dirty, 0, totalBitBlocks);
+     dirtyBlocks = 0;
+     if (blocks) *blocks = written;
+     return true;

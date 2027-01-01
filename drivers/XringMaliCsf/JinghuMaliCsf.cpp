@@ -107,11 +107,61 @@ volatile uint64_t xring_mali_fallback_sync_bos = 0ULL;
 volatile uint64_t xring_mali_comp_drains    = 0ULL;
 volatile uint32_t xring_mali_tpc_applied    = 0u;
 volatile uint32_t xring_mali_tpc_cfg0       = 0u;
+volatile uint64_t xring_mali_v28_uninit_allocs   = 0ULL;
+volatile uint64_t xring_mali_v28_gpu_priv_subs   = 0ULL;
+volatile uint64_t xring_mali_v28_chain_l2_subs   = 0ULL;
+volatile uint64_t xring_mali_v28_scoped_sync_subs = 0ULL;
 
 XringMaliMetalDiag xring_mali_metal_diag{};
 char xring_mali_metal_rows[32][96]{};
 volatile uint32_t xring_mali_metal_rows_seq = 0u;
 } // extern "C"
+
+namespace {
+
+/* Mali KMD V28 (UniXNU-xring-o1-common@683a179) submit & BO fast-path flags */
+constexpr uint32_t kMaliBoFlagUninit             = (1u << 4);
+constexpr uint32_t kMaliSubmitFlagGpuPrivate     = (1u << 8);
+constexpr uint32_t kMaliSubmitFlagChainCont      = (1u << 9);
+constexpr uint32_t kMaliSubmitFlagScopedSync     = (1u << 10);
+constexpr uint32_t kMaliSubmitFlagsMaskV28       =
+    XRING_MALI_SUBMIT_FLAGS_MASK | kMaliSubmitFlagGpuPrivate |
+    kMaliSubmitFlagChainCont | kMaliSubmitFlagScopedSync;
+
+static inline bool jinghuMaliV28Enabled()
+{
+    static volatile int sInit = 0;
+    static volatile uint32_t sEn = 1u;
+    if (__atomic_load_n(&sInit, __ATOMIC_ACQUIRE) == 0) {
+        uint32_t v = 1u;
+        (void)PE_parse_boot_argn("mali-v28", &v, sizeof(v));
+        __atomic_store_n(&sEn, v ? 1u : 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&sInit, 1, __ATOMIC_RELEASE);
+    }
+    return __atomic_load_n(&sEn, __ATOMIC_RELAXED) != 0u;
+}
+
+static inline bool jinghuMaliEncodeGpuPrivatePostFlush(uint32_t csRegCount, uint64_t *outQw)
+{
+    if (!outQw || csRegCount < 8u || csRegCount > 256u || (csRegCount & 3u) != 0u) return false;
+    const uint8_t k2 = static_cast<uint8_t>(csRegCount - 2u);
+    /* FLUSH_CACHE2 (0x38): OTHER=NONE(0), LSC=CLEAN(1), L2=NONE(0), wait_mask=0xFFFF */
+    *outQw = (0x38ULL << 56u) | (static_cast<uint64_t>(k2) << 40u) |
+             (0xFFFFULL << 16u) | (0ULL << 8u) | (1ULL << 4u) | 0ULL;
+    return true;
+}
+
+static inline bool jinghuMaliEncodeChainPreFlush(uint32_t csRegCount, uint64_t *outQw)
+{
+    if (!outQw || csRegCount < 8u || csRegCount > 256u || (csRegCount & 3u) != 0u) return false;
+    const uint8_t k2 = static_cast<uint8_t>(csRegCount - 2u);
+    /* FLUSH_CACHE2 (0x38): OTHER=INV(2), LSC=CLEAN(1), L2=NONE(0), wait_mask=0 */
+    *outQw = (0x38ULL << 56u) | (static_cast<uint64_t>(k2) << 40u) |
+             (0ULL << 16u) | (2ULL << 8u) | (1ULL << 4u) | 0ULL;
+    return true;
+}
+
+} // namespace
 
 class AGXDeviceUserClient;
 
@@ -3510,7 +3560,7 @@ IOReturn XringMaliCsf::submitGroup(uint64_t clientId, uint64_t pgdPa, MaliClient
     if (!grp || !grp->active || !req || !rep) { if (streamDesc) streamDesc->release(); return kIOReturnBadArgument; }
     if (req->subqueue_idx >= grp->subqueueCount) { if (streamDesc) streamDesc->release(); return kIOReturnBadArgument; }
     if ((req->stream_size & 7u) != 0u) { if (streamDesc) streamDesc->release(); return kIOReturnBadArgument; }
-    if ((req->flags & ~XRING_MALI_SUBMIT_FLAGS_MASK) != 0u) { if (streamDesc) streamDesc->release(); return kIOReturnUnsupported; }
+    if ((req->flags & ~kMaliSubmitFlagsMaskV28) != 0u) { if (streamDesc) streamDesc->release(); return kIOReturnUnsupported; }
 
     uint64_t t0 = nowUs();
     IOLockLock(lock_);
@@ -3567,6 +3617,24 @@ IOReturn XringMaliCsf::submitGroup(uint64_t clientId, uint64_t pgdPa, MaliClient
         return kIOReturnBadArgument;
     }
 
+    if (jinghuMaliV28Enabled()) {
+        if ((req->flags & kMaliSubmitFlagChainCont) != 0u &&
+            sq.lastSubmittedFence != 0ULL && req->stream_size > 0u) {
+            uint64_t chainPreFlush = 0ULL;
+            if (jinghuMaliEncodeChainPreFlush(devInfo_.cs_reg_count, &chainPreFlush)) {
+                pkt[1] = chainPreFlush;
+                __atomic_add_fetch(&xring_mali_v28_chain_l2_subs, 1ULL, __ATOMIC_RELAXED);
+            }
+        }
+        if ((req->flags & kMaliSubmitFlagGpuPrivate) != 0u) {
+            uint64_t privPostFlush = 0ULL;
+            if (jinghuMaliEncodeGpuPrivatePostFlush(devInfo_.cs_reg_count, &privPostFlush)) {
+                pkt[7] = privPostFlush;
+                __atomic_add_fetch(&xring_mali_v28_gpu_priv_subs, 1ULL, __ATOMIC_RELAXED);
+            }
+        }
+    }
+
     sq.lastSubmittedFence = nextFence;
     sq.lastStreamAddr = req->stream_addr;
     sq.lastStreamSize = req->stream_size;
@@ -3575,6 +3643,16 @@ IOReturn XringMaliCsf::submitGroup(uint64_t clientId, uint64_t pgdPa, MaliClient
     sq.lastStreamBoOff = streamBoOff;
     totalSubmissions_++;
     xring_mali_submits = static_cast<uint32_t>(totalSubmissions_);
+    if (totalSubmissions_ == 200ULL || (totalSubmissions_ % 10000ULL) == 0ULL) {
+        printf("[XRING_MALI] v28 sub=%llu uninit=%llu priv=%llu chain=%llu scoped=%llu seedSkip=%llu fbSync=%llu\n",
+               static_cast<unsigned long long>(totalSubmissions_),
+               static_cast<unsigned long long>(__atomic_load_n(&xring_mali_v28_uninit_allocs, __ATOMIC_RELAXED)),
+               static_cast<unsigned long long>(__atomic_load_n(&xring_mali_v28_gpu_priv_subs, __ATOMIC_RELAXED)),
+               static_cast<unsigned long long>(__atomic_load_n(&xring_mali_v28_chain_l2_subs, __ATOMIC_RELAXED)),
+               static_cast<unsigned long long>(__atomic_load_n(&xring_mali_v28_scoped_sync_subs, __ATOMIC_RELAXED)),
+               static_cast<unsigned long long>(__atomic_load_n(&xring_mali_seed_skips, __ATOMIC_RELAXED)),
+               static_cast<unsigned long long>(__atomic_load_n(&xring_mali_fallback_sync_bos, __ATOMIC_RELAXED)));
+    }
     if (&jinghu_dvfs_activity_kick != nullptr) {
         jinghu_dvfs_activity_kick();
     }
@@ -4381,7 +4459,7 @@ IOReturn XringMaliCsf::submitHwQueue(MaliClientQueue *q, const XringMaliAbiSubmi
 {
     if (!q || !q->active || !req || !rep) return kIOReturnBadArgument;
     if (req->cmd_bytes == 0u || (req->cmd_bytes & 7u) != 0u || req->cmd_bytes > q->ringBytes) return kIOReturnBadArgument;
-    if ((req->flags & ~XRING_MALI_SUBMIT_FLAGS_MASK) != 0u) return kIOReturnUnsupported;
+    if ((req->flags & ~kMaliSubmitFlagsMaskV28) != 0u) return kIOReturnUnsupported;
 
     IOLockLock(lock_);
     uint64_t t0 = nowUs();
@@ -4767,9 +4845,11 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *opt
 
 IOReturn AGXDeviceUserClient::doBoAlloc(const XringMaliAbiBoAlloc *req, XringMaliAbiBoAllocReply *rep)
 {
+    const uint32_t allowedAllocFlags =
+        (XRING_MALI_BO_FLAGS_MASK & ~XRING_MALI_BO_FLAG_HOST_IMPORTED) | kMaliBoFlagUninit;
     if (!req || !rep || req->bytes == 0u || (req->bytes & 4095u) != 0u ||
         req->bytes > XRING_MALI_MAX_BO_BYTES || req->align_log2 < 12u || req->align_log2 > 21u ||
-        (req->flags & ~(XRING_MALI_BO_FLAGS_MASK & ~XRING_MALI_BO_FLAG_HOST_IMPORTED)) != 0u) {
+        (req->flags & ~allowedAllocFlags) != 0u) {
         return kIOReturnBadArgument;
     }
 
@@ -4778,6 +4858,7 @@ IOReturn AGXDeviceUserClient::doBoAlloc(const XringMaliAbiBoAlloc *req, XringMal
 
     IOBufferMemoryDescriptor *desc = nullptr;
     const bool isContig = (req->flags & XRING_MALI_BO_FLAG_CONTIGUOUS) != 0u;
+    const bool isUninit = jinghuMaliV28Enabled() && ((req->flags & kMaliBoFlagUninit) != 0u);
     if (isContig) {
         IOOptionBits opts = static_cast<IOOptionBits>(kIODirectionInOut) |
                             static_cast<IOOptionBits>(kIOMemoryMapperNone) |
@@ -4809,7 +4890,12 @@ IOReturn AGXDeviceUserClient::doBoAlloc(const XringMaliAbiBoAlloc *req, XringMal
         }
     }
 
-    if (isContig) {
+    if (isUninit) {
+        /* Mali KMD V28 UNINIT: skip kmap + bzero on GPU scratch/RT BOs, but still purge
+         * any lingering WB CPU D-cache lines on COHERENCY_NONE. */
+        __atomic_add_fetch(&xring_mali_v28_uninit_allocs, 1ULL, __ATOMIC_RELAXED);
+        flushDescriptorPhysCache(desc, 0u, allocBytes);
+    } else if (isContig) {
         void *kcpu = desc->getBytesNoCopy();
         if (!kcpu) { desc->complete(); desc->release(); return kIOReturnNoMemory; }
         bzero(kcpu, static_cast<size_t>(allocBytes));
@@ -4837,7 +4923,8 @@ IOReturn AGXDeviceUserClient::doBoAlloc(const XringMaliAbiBoAlloc *req, XringMal
     *obj = {desc, allocBytes, false, false, true};
 
     uint64_t handle = 0;
-    if (xring_mali_kmd_bo_register(kmd_, allocBytes, req->flags, obj, &handle) != XRING_MALI_OK) {
+    const uint32_t kmdBoFlags = req->flags & XRING_MALI_BO_FLAGS_MASK;
+    if (xring_mali_kmd_bo_register(kmd_, allocBytes, kmdBoFlags, obj, &handle) != XRING_MALI_OK) {
         IODeleteData(obj, MaliBoObj, 1);
         desc->complete();
         desc->release();
@@ -5139,8 +5226,16 @@ IOReturn AGXDeviceUserClient::doGroupSubmit(const XringMaliAbiGroupSubmit *req, 
     if (!req || !rep || !provider_ || !groups_) return kIOReturnBadArgument;
     for (uint32_t i = 0; i < kMaxClientGroups; ++i) {
         if (groups_[i].active && groups_[i].groupId == req->group_id) {
-            /* Flush CPU caches for any non-seed-tracked dirty host-imported WB buffers before GPU reads them */
-            syncAllHostImportedBos(true);
+            /* Mali KMD V28 SCOPED_IMPORT_SYNC (0x400): skip O(N) full-BO sweep when userspace
+             * already explicitly synced only the touched IOSurface BOs via Selectors 25/26. */
+            const bool scopedSync = jinghuMaliV28Enabled() &&
+                                    ((req->flags & kMaliSubmitFlagScopedSync) != 0u);
+            if (scopedSync) {
+                __atomic_add_fetch(&xring_mali_v28_scoped_sync_subs, 1ULL, __ATOMIC_RELAXED);
+            } else {
+                /* Flush CPU caches for any non-seed-tracked dirty host-imported WB buffers before GPU reads them */
+                syncAllHostImportedBos(true);
+            }
             MaliClientGroup *grp = &groups_[i];
             /* Boot 127: If this group previously timed out / faulted (leaving chunks leaked in heap.ctxBuf),
              * cleanly rebuild the client's Tiler Heap free-list before re-submitting when no other group
@@ -5184,7 +5279,8 @@ IOReturn AGXDeviceUserClient::doGroupSubmit(const XringMaliAbiGroupSubmit *req, 
             }
             IOReturn rc = provider_->submitGroup(clientId_, pgd, grp, req, streamDesc, streamBoOff, rep);
             IOLockLock(cliLock_);
-            if (rc == kIOReturnSuccess && (req->flags & XRING_MALI_SUBMIT_FLAG_WAIT_SYNC) && !isCompositor_) {
+            if (rc == kIOReturnSuccess && (req->flags & XRING_MALI_SUBMIT_FLAG_WAIT_SYNC) &&
+                !isCompositor_ && !scopedSync) {
                 syncAllHostImportedBos(false);
             }
             return rc;
