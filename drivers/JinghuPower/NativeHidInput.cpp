@@ -705,6 +705,7 @@ public:
             return true;
         }
         if (pogoOnly) {
+            setProperty("Built-In",true);
             setProperty("PrimaryUsagePage",(unsigned long long)0x01,32);
             setProperty("PrimaryUsage",(unsigned long long)0x06,32);
             setProperty("VendorID",(unsigned long long)0x2717,32);
