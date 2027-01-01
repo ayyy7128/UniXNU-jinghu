@@ -635,6 +635,7 @@ static void pogoWorker(void *, wait_result_t)
 {
     IOSleep(4500); /* Let SPMI, GPIO, and NativeHidInput finish boot bringup first */
     xring_kbd_cfg_default(&gPogo.cfg);
+    gPogo.cfg.flip_y = false; /* O80 floating keyboard touchpad Y is already top-down */
     gPogo.cfg.keep_lone = true;
     xring_kbd_state_init(&gPogo.kbd);
 
