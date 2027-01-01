@@ -291,7 +291,7 @@ index cab6f75..ac41e4b 100644
 +
  } // namespace nm::mali::blit_kernels
 diff --git a/csf-mali/include/nm_mali_csf.h b/csf-mali/include/nm_mali_csf.h
-index 65289f2..c252f6f 100644
+index 65289f2..745d852 100644
 --- a/csf-mali/include/nm_mali_csf.h
 +++ b/csf-mali/include/nm_mali_csf.h
 @@ -368,6 +368,7 @@ typedef struct NmMaliCsfShaderDesc {
@@ -302,6 +302,22 @@ index 65289f2..c252f6f 100644
      uint32_t srt_max_slot1;  /* Max SRT Table 1 slot+1 referenced for dual-use storage textures */
  } NmMaliCsfShaderDesc;
  
+@@ -474,6 +475,7 @@ typedef struct NmMaliCsfComputeDispatch {
+     uint64_t wls_gpu_va;    /* Required when shader->wls_size_bytes > 0 */
+     uint64_t wls_size_bytes;/* Capacity of wls_gpu_va allocation */
+     uint64_t tls_gpu_va;    /* Required when shader->tls_size_bytes > 0 */
++    uint32_t tls_stride_thread_bytes; /* Optional floor for LOCAL_STORAGE.tls_size when using a sparse TLS BO */
+     uint32_t local_size_x;  /* Optional runtime threadsPerThreadgroup (0 -> use shader->local_size) */
+     uint32_t local_size_y;
+     uint32_t local_size_z;
+@@ -815,6 +817,7 @@ typedef struct NmMaliCsfRenderPass {
+     bool has_blend_const;
+     float blend_const_rgba[4];
+     uint64_t tls_gpu_va;              /* Required when any VS/FS in this pass has tls_size_bytes > 0 */
++    uint32_t tls_stride_thread_bytes; /* Optional floor for LOCAL_STORAGE.tls_size when using a sparse TLS BO */
+     /* Phase 6 4x MSAA + hardware MALI_MSAA_AVERAGE resolve (zero-init safe => 1x) */
+     uint32_t sample_count;            /* 0 or 1 -> 1x; 4 -> 4x MSAA TBDR */
+     uint64_t color0_resolve_gpu_va;   /* Optional 1x resolve destination when sample_count == 4 */
 diff --git a/csf-mali/include/nm_mali_csf_bridge.hpp b/csf-mali/include/nm_mali_csf_bridge.hpp
 index 0fba8cc..3a92860 100644
 --- a/csf-mali/include/nm_mali_csf_bridge.hpp
@@ -315,7 +331,7 @@ index 0fba8cc..3a92860 100644
      return NM_MALI_CSF_OK;
  }
 diff --git a/csf-mali/src/csf_mali_v13.c b/csf-mali/src/csf_mali_v13.c
-index 4b635f3..700be24 100644
+index 4b635f3..c5e3abe 100644
 --- a/csf-mali/src/csf_mali_v13.c
 +++ b/csf-mali/src/csf_mali_v13.c
 @@ -1075,6 +1075,11 @@ static int32_t emit_srt_table0(NmMaliGpuArena *arena,
@@ -358,11 +374,56 @@ index 4b635f3..700be24 100644
      if (shader && shader->uses_dummy_sampler) {
          pack_mali_dummy_sampler(slots + (size_t)NM_SRT_DUMMY_SAMPLER_SLOT * 32u);
      }
+@@ -1579,7 +1605,10 @@ static int32_t emit_compute_into_cs(NmMaliGpuArena *arena,
+             return NM_MALI_CSF_ERR_INVALID_ARG;
+         }
+     }
+-    if (s->tls_size_bytes > 0u && params->tls_gpu_va == 0u) {
++    const uint32_t eff_tls_bytes = s->tls_size_bytes
++        ? MAX2(s->tls_size_bytes, params->tls_stride_thread_bytes)
++        : 0u;
++    if (eff_tls_bytes > 0u && params->tls_gpu_va == 0u) {
+         return NM_MALI_CSF_ERR_INVALID_ARG;
+     }
+ 
+@@ -1587,8 +1616,10 @@ static int32_t emit_compute_into_cs(NmMaliGpuArena *arena,
+     int32_t rc = emit_shader_program_desc(arena, s, false, &spd_gpu);
+     if (rc != NM_MALI_CSF_OK) return rc;
+ 
+-    rc = emit_local_storage_desc(arena, s->tls_size_bytes, params->tls_gpu_va,
+-                                 eff_wls, wls_instances, params->wls_gpu_va,
++    rc = emit_local_storage_desc(arena, eff_tls_bytes,
++                                 eff_tls_bytes ? params->tls_gpu_va : 0u,
++                                 eff_wls, wls_instances,
++                                 eff_wls ? params->wls_gpu_va : 0u,
+                                  &tsd_gpu);
+     if (rc != NM_MALI_CSF_OK) return rc;
+ 
+@@ -3161,7 +3192,10 @@ static int32_t emit_single_idvs_draw(NmMaliGpuArena *arena,
+ 
+     const bool is_points = (dc->primitive == NM_MALI_CSF_PRIM_POINTS);
+     const bool first_draw = !cache || !cache->valid;
+-    const uint32_t shared_tls_bytes = MAX2(vs->tls_size_bytes, fs->tls_size_bytes);
++    const uint32_t raw_tls_bytes = MAX2(vs->tls_size_bytes, fs->tls_size_bytes);
++    const uint32_t shared_tls_bytes = raw_tls_bytes
++        ? MAX2(raw_tls_bytes, params->tls_stride_thread_bytes)
++        : 0u;
+     if (shared_tls_bytes > 0u && params->tls_gpu_va == 0u) {
+         return NM_MALI_CSF_ERR_INVALID_ARG;
+     }
 diff --git a/runner-ios/include/xring_mali_transport.hpp b/runner-ios/include/xring_mali_transport.hpp
-index aa21b2c..f9b0da2 100644
+index aa21b2c..86e1846 100644
 --- a/runner-ios/include/xring_mali_transport.hpp
 +++ b/runner-ios/include/xring_mali_transport.hpp
-@@ -323,6 +323,114 @@ public:
+@@ -33,6 +33,7 @@ static constexpr uint64_t kHostWcPageBytes         = 16384ULL;
+ static constexpr uint32_t kXringMaliMethodSyncWrittenAliases = 25u; /* opt-pack-v4 kernel selector 25 */
+ static constexpr uint32_t kXringMaliMethodSyncDirtyAliases   = 26u; /* opt-pack-v4 kernel selector 26 */
+ static constexpr kern_return_t kDarwinIOReturnTimeout = static_cast<kern_return_t>(0xE00002D6u);
++static constexpr kern_return_t kDarwinIOReturnAborted = static_cast<kern_return_t>(0xE00002EBu);
+ static constexpr uint64_t kKernelWaitSyncBudgetNs  = 2000000000ULL; /* XringMaliCsf::submitGroup WAIT_SYNC timeout */
+ 
+ struct IoKitVtbl {
+@@ -323,6 +324,114 @@ public:
          return true;
      }
  
@@ -477,7 +538,46 @@ index aa21b2c..f9b0da2 100644
      bool alloc_bo(uint64_t min_bytes, bool exec, XringMaliBo &out) {
          out = {};
          const uint64_t aligned = (min_bytes + kHostWcPageBytes - 1ULL) & ~(kHostWcPageBytes - 1ULL);
-@@ -658,6 +766,75 @@ public:
+@@ -580,6 +689,20 @@ public:
+         return true;
+     }
+ 
++    bool recreate_tiler_heap(uint32_t chunk_size, uint32_t init_chunks, uint32_t max_chunks) {
++        if (conn_ == 0) return false;
++        if (tiler_heap_.handle != 0) {
++            XringMaliAbiTilerHeapDestroy dreq{ tiler_heap_.handle };
++            (void)call(XRING_MALI_METHOD_TILER_HEAP_DESTROY, &dreq, sizeof(dreq), nullptr, nullptr);
++            tiler_heap_ = {};
++        }
++        return create_tiler_heap(chunk_size, init_chunks, max_chunks);
++    }
++
++    bool last_submit_aborted() const {
++        return last_submit_aborted_.load(std::memory_order_acquire);
++    }
++
+     const XringMaliTilerHeap &tiler_heap() const { return tiler_heap_; }
+ 
+     bool get_status(XringMaliAbiStatus &out) const {
+@@ -616,6 +739,7 @@ public:
+ 
+         XringMaliAbiGroupSubmitReply srep{};
+         size_t srep_sz = sizeof(srep);
++        last_submit_aborted_.store(false, std::memory_order_release);
+         kern_return_t kr = call(XRING_MALI_METHOD_GROUP_SUBMIT, &sreq, sizeof(sreq), &srep, &srep_sz);
+         if (kr == KERN_SUCCESS) {
+             out_exec_us = srep.exec_us;
+@@ -624,6 +748,9 @@ public:
+             arm64_dmb_osh();
+             return true;
+         }
++        if (kr == kDarwinIOReturnAborted) {
++            last_submit_aborted_.store(true, std::memory_order_release);
++        }
+ 
+         /* Extended timeout fallback for rare >2s GPU compute jobs */
+         if (kr == kDarwinIOReturnTimeout && timeout_ns > kKernelWaitSyncBudgetNs && srep.fence != 0u) {
+@@ -658,6 +785,79 @@ public:
          return false;
      }
  
@@ -499,12 +599,16 @@ index aa21b2c..f9b0da2 100644
 +
 +        XringMaliAbiGroupSubmitReply srep{};
 +        size_t srep_sz = sizeof(srep);
++        last_submit_aborted_.store(false, std::memory_order_release);
 +        kern_return_t kr = call(XRING_MALI_METHOD_GROUP_SUBMIT, &sreq, sizeof(sreq), &srep, &srep_sz);
 +        if (kr == KERN_SUCCESS && srep.fence != 0u) {
 +            out_fence = srep.fence;
 +            out_group_state = XRING_MALI_GROUP_STATE_OK;
 +            iokit_calls_saved_.fetch_add(2u, std::memory_order_relaxed);
 +            return true;
++        }
++        if (kr == kDarwinIOReturnAborted) {
++            last_submit_aborted_.store(true, std::memory_order_release);
 +        }
 +
 +        XringMaliAbiGroupGetState greq{ group_.group_id };
@@ -553,8 +657,16 @@ index aa21b2c..f9b0da2 100644
  private:
      kern_return_t call(uint32_t method, const void *in_buf, size_t in_len,
                         void *out_buf, size_t *out_len) const {
+@@ -780,6 +980,7 @@ private:
+     std::vector<std::pair<uint64_t, uint64_t>> free_va_ranges_;
+     std::unordered_map<uint64_t, XringMaliBo> bos_map_;
+     std::atomic<uint64_t> iokit_calls_saved_{0u};
++    std::atomic<bool> last_submit_aborted_{false};
+ };
+ 
+ } // namespace nm::mali::ios
 diff --git a/runtime/include/nm_mali_runtime.hpp b/runtime/include/nm_mali_runtime.hpp
-index 59cfaf9..a97f150 100644
+index 59cfaf9..89f7b55 100644
 --- a/runtime/include/nm_mali_runtime.hpp
 +++ b/runtime/include/nm_mali_runtime.hpp
 @@ -56,6 +56,10 @@ public:
@@ -568,7 +680,15 @@ index 59cfaf9..a97f150 100644
      virtual std::string last_alloc_error() const { return {}; }
      virtual bool import_host_bo(void *user_ptr, uint64_t size, bool read_only, NmGpuAllocation &out) = 0;
      /* Wave 3.0c P1-1: opt-in seed-tracked IOSurface import flag (defaults cleanly to import_host_bo) */
-@@ -82,6 +86,17 @@ public:
+@@ -76,12 +80,25 @@ public:
+     virtual uint64_t tiler_heap_ctx_va() const = 0;
+     virtual uint64_t tiler_first_chunk_va() const = 0;
+     virtual uint32_t tiler_chunk_size() const = 0;
++    virtual bool recreate_tiler_heap() { return true; }
++    virtual bool consume_last_submit_aborted() { return false; }
+     virtual bool submit_compute(const NmMaliGpuArena &arena, const NmMaliCsfStreamOut &cs, std::string &err) = 0;
+     virtual bool submit_render(const NmMaliGpuArena &arena, const NmMaliCsfRenderPassOut &rp, std::string &err) = 0;
+     virtual bool submit_batch(const NmMaliGpuArena & /*arena*/, const NmMaliCsfBatchOut & /*batch*/, std::string &err) {
          err = "INmMaliBackend::submit_batch not implemented";
          return false;
      }
@@ -586,7 +706,7 @@ index 59cfaf9..a97f150 100644
  };
  
  class NmMaliDevice;
-@@ -350,18 +365,18 @@ private:
+@@ -350,18 +367,18 @@ private:
  class NmMaliEvent {
  public:
      virtual ~NmMaliEvent() = default;
@@ -609,7 +729,7 @@ index 59cfaf9..a97f150 100644
  
  private:
      struct Listener {
-@@ -373,12 +388,20 @@ private:
+@@ -373,12 +390,20 @@ private:
      std::vector<Listener> listeners_;
  };
  
@@ -631,7 +751,7 @@ index 59cfaf9..a97f150 100644
      uint64_t used_size() const;
      uint64_t max_available_size(uint64_t align) const;
      NmStorageMode storage_mode() const { return storage_mode_; }
-@@ -386,15 +409,32 @@ public:
+@@ -386,15 +411,32 @@ public:
      std::shared_ptr<NmMaliBuffer> new_buffer(uint64_t length, std::string &err);
      std::shared_ptr<NmMaliBuffer> new_buffer_at_offset(uint64_t length, uint64_t offset, std::string &err);
      std::shared_ptr<NmMaliTexture> new_texture(const NmTextureDescriptor &desc, std::string &err);
@@ -666,7 +786,7 @@ index 59cfaf9..a97f150 100644
  };
  
  /* ---------------- Buffer & Texture ---------------- */
-@@ -425,6 +465,8 @@ public:
+@@ -425,6 +467,8 @@ public:
      void did_modify_range(uint64_t offset, uint64_t size);
      bool is_complete() const;
      void wait_until_complete() const;
@@ -675,7 +795,7 @@ index 59cfaf9..a97f150 100644
  
      /* Metal 3 newTextureWithDescriptor:offset:bytesPerRow:
       * Uses 100% zero-copy direct VA alias when (gpu_va + offset) and bytes_per_row are 64B-aligned,
-@@ -444,6 +486,25 @@ private:
+@@ -444,6 +488,25 @@ private:
      std::shared_ptr<NmSmallBufSlab> slab_owner_;
      uint32_t slab_offset_ = 0u;
      uint8_t slab_class_ = 0u;
@@ -701,7 +821,7 @@ index 59cfaf9..a97f150 100644
  };
  
  class NmMaliTexture : public std::enable_shared_from_this<NmMaliTexture> {
-@@ -514,6 +575,8 @@ public:
+@@ -514,6 +577,8 @@ public:
      uint64_t bo_handle() const { return memoryless_ ? 0u : alloc_.handle; }
      bool is_complete() const;
      void wait_until_complete() const;
@@ -710,7 +830,7 @@ index 59cfaf9..a97f150 100644
  
      uint64_t gpu_va() const { return memoryless_ ? 0u : alloc_.gpu_va; }
      uint64_t primary_byte_offset() const { return primary_offset_; }
-@@ -691,6 +754,25 @@ private:
+@@ -691,6 +756,25 @@ private:
      std::shared_ptr<SurfaceUseHooks> surface_use_hooks_;
      std::atomic<uint32_t> bindless_slot_{0u};
      NmBindlessSlotGuard bindless_guard_{};
@@ -736,7 +856,15 @@ index 59cfaf9..a97f150 100644
  };
  
  struct NmMaliSampler {
-@@ -1175,6 +1257,13 @@ public:
+@@ -802,6 +886,7 @@ struct NmImportedIosurfaceBo {
+ struct NmGpuScratchBo {
+     std::shared_ptr<INmMaliBackend> backend;
+     NmGpuAllocation bo{};
++    uint32_t tls_stride_thread_bytes = 0u;
+     ~NmGpuScratchBo();
+ };
+ 
+@@ -1175,6 +1260,13 @@ public:
      void end_encoding();
  
  private:
@@ -750,7 +878,7 @@ index 59cfaf9..a97f150 100644
      NmMaliCommandBuffer &cb_;
      bool ended_ = false;
  };
-@@ -1218,6 +1307,8 @@ public:
+@@ -1218,6 +1310,8 @@ public:
      double gpu_start_time() const;
      double gpu_end_time() const;
  
@@ -759,7 +887,7 @@ index 59cfaf9..a97f150 100644
      /* Internal execution entry called by NmMaliCommandQueue worker thread */
      void execute_on_queue_thread(const std::shared_ptr<NmMaliQueueState> &active_q = nullptr);
  
-@@ -1396,13 +1487,20 @@ struct NmMaliQueueState : public std::enable_shared_from_this<NmMaliQueueState>
+@@ -1396,13 +1490,20 @@ struct NmMaliQueueState : public std::enable_shared_from_this<NmMaliQueueState>
      uint64_t ensure_geom_buf_bo_on_worker();
      uint64_t ensure_sample_pos_bo_on_worker();
      NmGpuAllocation *ensure_arena_bo_on_worker(uint64_t required_bytes);
@@ -781,7 +909,7 @@ index 59cfaf9..a97f150 100644
      /* Wave 3.0c P1-2: cached WB staging buffer for CSF/descriptor assembly before 1 sequential WC memcpy */
      std::vector<uint8_t> arena_shadow_buf;
  
-@@ -1454,9 +1552,40 @@ struct NmMaliQueueState : public std::enable_shared_from_this<NmMaliQueueState>
+@@ -1454,9 +1555,40 @@ struct NmMaliQueueState : public std::enable_shared_from_this<NmMaliQueueState>
      std::condition_variable cv;
      std::deque<QueueSlot> slots;
      uint64_t next_slot_id = 1u;
@@ -822,7 +950,7 @@ index 59cfaf9..a97f150 100644
  };
  
  class NmMaliCommandQueue : public std::enable_shared_from_this<NmMaliCommandQueue> {
-@@ -1532,7 +1661,24 @@ public:
+@@ -1532,7 +1664,24 @@ public:
      bool alloc_bo_with_oom_retry(uint64_t size, uint64_t align, bool executable, NmGpuAllocation &out);
      bool alloc_bo_uninit_with_oom_retry(uint64_t size, uint64_t align, NmGpuAllocation &out);
      bool alloc_bo_gpu_only_with_oom_retry(uint64_t size, uint64_t align, NmGpuAllocation &out);
@@ -847,7 +975,7 @@ index 59cfaf9..a97f150 100644
      void set_iosurface_idle_limits(size_t max_entries, uint64_t max_bytes) {
          std::lock_guard<std::mutex> lk(iosurf_bo_mu_);
          iosurf_idle_max_entries_ = max_entries ? max_entries : 1u;
-@@ -1577,6 +1723,8 @@ public:
+@@ -1577,6 +1726,8 @@ public:
      std::shared_ptr<NmMaliComputePipeline> get_yflip_inplace_u8_pso(std::string &err);
      std::shared_ptr<NmMaliComputePipeline> get_rot_2d_u32_pso(std::string &err);
      std::shared_ptr<NmUploadedShaderBo> get_empty_depth_only_fs(std::string &err);
@@ -856,18 +984,28 @@ index 59cfaf9..a97f150 100644
      uint64_t rotated_gpu_blits() const { return rotated_gpu_blits_.load(std::memory_order_relaxed); }
      void note_rotated_gpu_blit() { rotated_gpu_blits_.fetch_add(1u, std::memory_order_relaxed); }
      bool get_or_compile_blend_shader(uint32_t color_format,
-@@ -1664,7 +1812,9 @@ public:
+@@ -1660,11 +1811,18 @@ public:
+     uint64_t get_iosurface_gpu_write_gen(uint32_t surface_id);
+ 
+     /* Device-persistent Mali v13 TILER_HEAP descriptor (1:1 with backend tiler_heap_ctx_va,
+-     * initialized once and mutated in-place by Mali CSF hardware across all queues & render passes). */
++     * initialized once and mutated in-place by Mali CSF hardware across all queues & render passes).
++     * Rebuilt atomically in lockstep with the kernel tiler heap after any GPU fault or hardware reset. */
      uint64_t ensure_tiler_heap_desc_bo();
++    void mark_tiler_heap_dirty() noexcept { tiler_heap_dirty_.store(true, std::memory_order_release); }
++    bool is_tiler_heap_dirty() const noexcept { return tiler_heap_dirty_.load(std::memory_order_acquire); }
++    bool recover_tiler_heap_if_dirty();
  
      /* Device-shared GPU-only TLS & WLS scratch BOs (shared across queues, zero CPU mmap, refcounted across in-flight CBs). */
 -    std::shared_ptr<NmGpuScratchBo> acquire_tls_scratch_bo(uint64_t required_bytes);
 +    std::shared_ptr<NmGpuScratchBo> acquire_tls_scratch_bo(uint64_t required_bytes,
 +                                                           uint64_t per_core_bytes = 0u,
-+                                                           uint32_t core_id_range = 0u);
++                                                           uint32_t core_id_range = 0u,
++                                                           uint32_t stride_thread_bytes = 0u);
      std::shared_ptr<NmGpuScratchBo> acquire_wls_scratch_bo(uint64_t required_bytes);
  
      /* Resource-level synchronization for -[MTLResource waitUntilComplete] (QuartzCore wait_for_surface)
-@@ -1774,6 +1924,10 @@ private:
+@@ -1774,6 +1932,10 @@ private:
      std::shared_ptr<NmMaliComputePipeline> yflip_inplace_u8_;
      std::shared_ptr<NmMaliComputePipeline> rot_2d_u32_;
      std::shared_ptr<NmUploadedShaderBo> empty_depth_only_fs_;
@@ -878,7 +1016,12 @@ index 59cfaf9..a97f150 100644
  
      std::atomic<uint64_t> next_fence_id_{1u};
      std::atomic<uint64_t> next_scanout_cmd_id_{0u};
-@@ -1825,6 +1979,9 @@ private:
+@@ -1821,10 +1983,14 @@ private:
+ 
+     std::mutex tiler_heap_desc_mu_;
+     NmGpuAllocation tiler_heap_desc_bo_{};
++    std::atomic<bool> tiler_heap_dirty_{false};
+ 
      std::mutex scratch_bo_mu_;
      std::shared_ptr<NmGpuScratchBo> tls_scratch_bo_;
      std::shared_ptr<NmGpuScratchBo> wls_scratch_bo_;
@@ -888,7 +1031,7 @@ index 59cfaf9..a97f150 100644
  
      mutable std::mutex bindless_mu_;
      NmGpuAllocation bindless_pool_bo_{};
-@@ -1877,6 +2034,20 @@ private:
+@@ -1877,6 +2043,20 @@ private:
          iosurf_bo_idle_map_;
      uint64_t iosurf_bo_idle_bytes_ = 0u;
  
@@ -910,7 +1053,7 @@ index 59cfaf9..a97f150 100644
       * Universal across ALL processes (Photos, Safari, Bilibili, AVFoundation, CoreImage, QuickLook).
       * Keyed by (iosurface_id, apple_fmt, width, height, matrix, full_range); OOM-drained with iosurf_bo_cache_. */
 diff --git a/runtime/include/nm_mali_xring_backend.hpp b/runtime/include/nm_mali_xring_backend.hpp
-index 4f9009f..3ee153b 100644
+index 4f9009f..704857a 100644
 --- a/runtime/include/nm_mali_xring_backend.hpp
 +++ b/runtime/include/nm_mali_xring_backend.hpp
 @@ -83,7 +83,7 @@ public:
@@ -1035,10 +1178,35 @@ index 4f9009f..3ee153b 100644
                  large_bo_pool_.push_back(bo);
                  large_pool_bytes_ += bo.size_bytes;
                  prof_free_cnt_.fetch_add(1u, std::memory_order_relaxed);
-@@ -393,6 +445,47 @@ public:
-         return true;
+@@ -374,6 +426,16 @@ public:
+         return sz ? sz : (2u * 1024u * 1024u);
      }
  
++    bool recreate_tiler_heap() override {
++        std::scoped_lock lk(bo_mu_, submit_mu_);
++        if (!opened_.load(std::memory_order_acquire)) return false;
++        return transport_.recreate_tiler_heap(tiler_chunk_bytes_, tiler_init_chunks_, tiler_max_chunks_);
++    }
++
++    bool consume_last_submit_aborted() override {
++        return last_submit_aborted_.exchange(false, std::memory_order_acq_rel);
++    }
++
+     bool submit_batch(const NmMaliGpuArena & /*arena*/, const NmMaliCsfBatchOut &batch, std::string &err) override {
+         const uint64_t tw0 = now_us();
+         std::lock_guard<std::mutex> lk(submit_mu_);
+@@ -387,9 +449,54 @@ public:
+         prof_sub_wall_us_.fetch_add(now_us() - t0, std::memory_order_relaxed);
+         prof_sub_exec_us_.fetch_add(exec_us, std::memory_order_relaxed);
+         if (!ok) {
++            last_submit_aborted_.store(transport_.last_submit_aborted(), std::memory_order_release);
+             err = "XringMaliLiveBackend: unified batch submit_and_wait failed (state=" + std::to_string(state) + ")";
+             return false;
+         }
++        last_submit_aborted_.store(false, std::memory_order_release);
++        return true;
++    }
++
 +    bool supports_async_batch() const override {
 +        static const bool enabled = []() {
 +            const char *e = std::getenv("NM_MALI_DISABLE_ASYNC_PIPE");
@@ -1058,9 +1226,11 @@ index 4f9009f..3ee153b 100644
 +        const bool ok = transport_.submit_async(0u, batch.cs_gpu_va, batch.cs_bytes, out_fence, state);
 +        prof_sub_cnt_.fetch_add(1u, std::memory_order_relaxed);
 +        if (!ok) {
++            last_submit_aborted_.store(transport_.last_submit_aborted(), std::memory_order_release);
 +            err = "XringMaliLiveBackend: unified batch submit_async failed (state=" + std::to_string(state) + ")";
 +            return false;
 +        }
++        last_submit_aborted_.store(false, std::memory_order_release);
 +        return true;
 +    }
 +
@@ -1077,13 +1247,10 @@ index 4f9009f..3ee153b 100644
 +                  ", state=" + std::to_string(out_group_state) + ")";
 +            return false;
 +        }
-+        return true;
-+    }
-+
-     bool submit_compute(const NmMaliGpuArena & /*arena*/, const NmMaliCsfStreamOut &cs, std::string &err) override {
-         const uint64_t tw0 = now_us();
-         std::lock_guard<std::mutex> lk(submit_mu_);
-@@ -490,6 +583,13 @@ private:
+         return true;
+     }
+ 
+@@ -490,12 +597,20 @@ private:
      static constexpr uint64_t kLargePoolMaxBoBytes    = 48ULL * 1024ULL * 1024ULL;
      static constexpr uint64_t kLargePoolMaxTotalBytes = 160ULL * 1024ULL * 1024ULL;
      static constexpr size_t   kLargePoolMaxEntries    = 12u;
@@ -1097,6 +1264,13 @@ index 4f9009f..3ee153b 100644
      std::array<std::vector<NmGpuAllocation>, kPoolBucketCount> bo_buckets_;
      size_t bo_pool_entries_ = 0u;
      uint64_t bo_pool_bytes_ = 0u;
+     std::vector<NmGpuAllocation> large_bo_pool_;
+     uint64_t large_pool_bytes_ = 0u;
+     std::atomic<uint64_t> prof_oom_drains_{0u};
++    std::atomic<bool> last_submit_aborted_{false};
+     mutable std::mutex bo_mu_;
+     mutable std::mutex submit_mu_;
+ };
 diff --git a/runtime/include/nm_mali_ycbcr.hpp b/runtime/include/nm_mali_ycbcr.hpp
 index 59539dd..23cf559 100644
 --- a/runtime/include/nm_mali_ycbcr.hpp
@@ -1312,7 +1486,7 @@ index 59539dd..23cf559 100644
      if (spec.bit_depth == NmYcbcrBitDepth::Bits8) {
          if (uint64_t(src.plane0_bpr) < uint64_t(eff_w) ||
 diff --git a/runtime/src/nm_mali_runtime.cpp b/runtime/src/nm_mali_runtime.cpp
-index 6858d52..67182bf 100644
+index 6858d52..19a9129 100644
 --- a/runtime/src/nm_mali_runtime.cpp
 +++ b/runtime/src/nm_mali_runtime.cpp
 @@ -105,6 +105,24 @@ inline void push_unique_alias(NmSmallHandleSet<uint64_t, 32u> &s, uint64_t a) {
@@ -1429,10 +1603,14 @@ index 6858d52..67182bf 100644
 +        }
 +    }
 +    used_bytes_ = (used_bytes_ >= clamped_size) ? (used_bytes_ - clamped_size) : 0u;
-+}
-+
+ }
+ 
+-bool NmMaliHeap::suballocate(uint64_t bytes, uint64_t align, NmGpuAllocation &out) {
 +void NmMaliHeap::release_range(uint64_t offset, uint64_t size) {
-+    std::lock_guard<std::mutex> lk(mu_);
+     std::lock_guard<std::mutex> lk(mu_);
+-    uint64_t a = (align < 64u) ? 64u : align;
+-    uint64_t off = align_up_u64(cursor_, a);
+-    if (bytes == 0u || off > alloc_.size_bytes || bytes > alloc_.size_bytes - off) {
 +    insert_free_range_locked(offset, size);
 +}
 +
@@ -1444,15 +1622,11 @@ index 6858d52..67182bf 100644
 +    if (live_subresources_ > 0u) {
 +        live_subresources_--;
 +    }
- }
- 
--bool NmMaliHeap::suballocate(uint64_t bytes, uint64_t align, NmGpuAllocation &out) {
++}
++
 +bool NmMaliHeap::suballocate(uint64_t bytes, uint64_t align, NmGpuAllocation &out,
 +                             uint64_t &out_offset, uint64_t &out_size) {
-     std::lock_guard<std::mutex> lk(mu_);
--    uint64_t a = (align < 64u) ? 64u : align;
--    uint64_t off = align_up_u64(cursor_, a);
--    if (bytes == 0u || off > alloc_.size_bytes || bytes > alloc_.size_bytes - off) {
++    std::lock_guard<std::mutex> lk(mu_);
 +    if (alloc_.handle == 0u || bytes == 0u) return false;
 +    const uint64_t a = (align < 64u) ? 64u : align;
 +
@@ -2380,7 +2554,15 @@ index 6858d52..67182bf 100644
              for (const auto &ca : op.render_pass.pass.colors) {
                  if (ca.y_invert || ca.resolve_y_invert) cur_seg_ops += 2u;
                  if (ca.texture && ca.texture->has_gpu_rot_backing()) cur_seg_ops += 2u;
-@@ -3892,10 +4614,15 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+@@ -3885,6 +4607,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+     auto q_locked = active_q;
+ 
+     uint64_t tls_gpu_va = 0u;
++    uint32_t tls_stride_thread_bytes = 0u;
+     std::shared_ptr<NmGpuScratchBo> tls_scratch_ref;
+     struct TempBoGuard {
+         INmMaliBackend &be;
+@@ -3892,12 +4615,25 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
          ~TempBoGuard() { if (bo.handle) be.free_bo(bo); }
      };
      if (max_tls_thread_bytes > 0u) {
@@ -2391,13 +2573,40 @@ index 6858d52..67182bf 100644
 +            (core_range > 0u && (req_tls_bytes % core_range) == 0u)
 +                ? (req_tls_bytes / core_range)
 +                : 0u;
++        const uint32_t threads_per_core = hw.max_threads_per_core ? hw.max_threads_per_core : 2048u;
++        const uint32_t req_tls_stride_thread_bytes =
++            (per_core_tls_bytes > 0u && (per_core_tls_bytes % threads_per_core) == 0u)
++                ? static_cast<uint32_t>(per_core_tls_bytes / threads_per_core)
++                : max_tls_thread_bytes;
          if (req_tls_bytes > 0u) {
 -            tls_scratch_ref = dev_->acquire_tls_scratch_bo(req_tls_bytes);
-+            tls_scratch_ref = dev_->acquire_tls_scratch_bo(req_tls_bytes, per_core_tls_bytes, core_range);
++            tls_scratch_ref = dev_->acquire_tls_scratch_bo(
++                req_tls_bytes, per_core_tls_bytes, core_range, req_tls_stride_thread_bytes);
              if (tls_scratch_ref && tls_scratch_ref->bo.gpu_va != 0u) {
                  tls_gpu_va = tls_scratch_ref->bo.gpu_va;
++                tls_stride_thread_bytes = std::max(req_tls_stride_thread_bytes,
++                                                   tls_scratch_ref->tls_stride_thread_bytes);
              }
-@@ -3969,10 +4696,36 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+             if (tls_gpu_va == 0u) {
+                 std::string detail = be.last_alloc_error();
+@@ -3943,6 +4679,16 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+     NmGpuAllocation temp_spos_bo{};
+     TempBoGuard temp_geom_guard{be, temp_geom_bo};
+     TempBoGuard temp_spos_guard{be, temp_spos_bo};
++    /* If a previous GPU job faulted or was aborted by another client's hardware reset,
++     * drain all in-flight completions first and rebuild the kernel tiler heap + userspace
++     * TILER_HEAP descriptor together so they never desynchronize. */
++    if (dev_->is_tiler_heap_dirty()) {
++        if (q_locked) {
++            q_locked->drain_in_flight_on_worker();
++        }
++        (void)dev_->recover_tiler_heap_if_dirty();
++    }
++
+     if (has_any_render) {
+         tiler_heap_desc_va = dev_->ensure_tiler_heap_desc_bo();
+         if (q_locked) {
+@@ -3969,10 +4715,36 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
      const uint64_t arena_bytes = std::max<uint64_t>(
          2u * 1024u * 1024u,
          align_up_u64(1024u * 1024u + uint64_t(max_seg_draws) * 8192u + uint64_t(max_seg_ops) * 16384u, 4096u));
@@ -2435,7 +2644,39 @@ index 6858d52..67182bf 100644
          arena_bo_ptr = q_locked->ensure_arena_bo_on_worker(arena_bytes);
      } else if (dev_->alloc_bo_uninit_with_oom_retry(arena_bytes, 4096u, temp_arena_bo)) {
          arena_bo_ptr = &temp_arena_bo;
-@@ -4794,6 +5547,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+@@ -4107,6 +4879,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+         disp.wls_gpu_va = wls_bytes ? wls_gpu_va : 0u;
+         disp.wls_size_bytes = wls_bytes;
+         disp.tls_gpu_va = c.pso->cs->desc.tls_size_bytes ? tls_gpu_va : 0u;
++        disp.tls_stride_thread_bytes = c.pso->cs->desc.tls_size_bytes ? tls_stride_thread_bytes : 0u;
+         return true;
+     };
+ 
+@@ -4501,6 +5274,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+         rp.draw_count = static_cast<uint32_t>(csf_draws.size());
+         rp.allow_zero_draws = (rp.draw_count == 0u && pass_has_clear_or_resolve(r.pass));
+         rp.tls_gpu_va = tls_gpu_va;
++        rp.tls_stride_thread_bytes = tls_stride_thread_bytes;
+ 
+         /* Round-7 + Wave 2.4 v2: Fast-skip C fb_load key query when no attachment loads existing pixels! */
+         bool any_load_existing = rp.color0_load_existing ||
+@@ -4589,6 +5363,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+         disp.grid_z = 1u;
+         disp.emit_scoreboard_init = true;
+         disp.tls_gpu_va = pso->cs->desc.tls_size_bytes ? tls_gpu_va : 0u;
++        disp.tls_stride_thread_bytes = pso->cs->desc.tls_size_bytes ? tls_stride_thread_bytes : 0u;
+         return true;
+     };
+ 
+@@ -4664,6 +5439,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+         disp.grid_z = 1u;
+         disp.emit_scoreboard_init = true;
+         disp.tls_gpu_va = pso->cs->desc.tls_size_bytes ? tls_gpu_va : 0u;
++        disp.tls_stride_thread_bytes = pso->cs->desc.tls_size_bytes ? tls_stride_thread_bytes : 0u;
+         return true;
+     };
+ 
+@@ -4794,6 +5570,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
                              push_unique_alias(dirty_aliases, t->host_alias_va());
                          }
                      }
@@ -2443,7 +2684,7 @@ index 6858d52..67182bf 100644
  
                      if (ws.cs_bufs_used >= ws.cs_bufs_pool.size()) ws.cs_bufs_pool.emplace_back();
                      auto &cs_buf_slot = ws.cs_bufs_pool[ws.cs_bufs_used++];
-@@ -4891,6 +5645,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+@@ -4891,6 +5668,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
                              push_unique_alias(dirty_aliases, t->host_alias_va());
                          }
                      }
@@ -2451,7 +2692,7 @@ index 6858d52..67182bf 100644
                      if (r.pass.visibility_result_buffer) {
                          const auto &oq_buf = r.pass.visibility_result_buffer;
                          (void)oq_buf->sync_cpu_to_gpu(0u, oq_buf->allocation().size_bytes);
-@@ -5014,6 +5769,9 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+@@ -5014,6 +5792,9 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
              if (batch_ops.empty()) continue;
  
              if (!dirty_aliases.empty()) {
@@ -2461,7 +2702,7 @@ index 6858d52..67182bf 100644
                  const uint64_t ts0 = now_us_steady();
                  (void)be.sync_dirty_aliases(dirty_aliases.data(), static_cast<uint32_t>(dirty_aliases.size()));
                  cb_backend_sub_us += (now_us_steady() - ts0);
-@@ -5035,6 +5793,69 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+@@ -5035,9 +5816,103 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
                  return;
              }
              flush_arena_to_gpu();
@@ -2469,7 +2710,22 @@ index 6858d52..67182bf 100644
 +            if (can_async_pipe) {
 +                uint64_t async_fence = 0u;
 +                const uint64_t ts0 = now_us_steady();
-+                const bool sub_ok = be.submit_batch_async(arena, bout, async_fence, run_err);
++                bool sub_ok = be.submit_batch_async(arena, bout, async_fence, run_err);
++                if (!sub_ok) {
++                    dev_->mark_tiler_heap_dirty();
++                    if (be.consume_last_submit_aborted()) {
++                        q_locked->drain_in_flight_on_worker(
++                            async_slot_guard.active ? async_slot_guard.slot : NmMaliQueueState::kArenaSlots);
++                        if (dev_->recover_tiler_heap_if_dirty() &&
++                            be.tiler_heap_ctx_va() == bp.tiler_heap_ctx_gpu_va) {
++                            run_err.clear();
++                            sub_ok = be.submit_batch_async(arena, bout, async_fence, run_err);
++                            if (!sub_ok) {
++                                dev_->mark_tiler_heap_dirty();
++                            }
++                        }
++                    }
++                }
 +                cb_backend_sub_us += (now_us_steady() - ts0);
 +                if (!sub_ok) {
 +                    finish_with_status(NmCommandBufferStatus::Error, "batch_sub_async: " + run_err);
@@ -2530,8 +2786,28 @@ index 6858d52..67182bf 100644
 +
              {
                  const uint64_t ts0 = now_us_steady();
-                 const bool sub_ok = be.submit_batch(arena, bout, run_err);
-@@ -5059,6 +5880,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+-                const bool sub_ok = be.submit_batch(arena, bout, run_err);
++                bool sub_ok = be.submit_batch(arena, bout, run_err);
++                if (!sub_ok) {
++                    dev_->mark_tiler_heap_dirty();
++                    if (be.consume_last_submit_aborted()) {
++                        if (q_locked) {
++                            q_locked->drain_in_flight_on_worker();
++                        }
++                        if (dev_->recover_tiler_heap_if_dirty() &&
++                            be.tiler_heap_ctx_va() == bp.tiler_heap_ctx_gpu_va) {
++                            run_err.clear();
++                            sub_ok = be.submit_batch(arena, bout, run_err);
++                            if (!sub_ok) {
++                                dev_->mark_tiler_heap_dirty();
++                            }
++                        }
++                    }
++                }
+                 cb_backend_sub_us += (now_us_steady() - ts0);
+                 if (!sub_ok) {
+                     finish_with_status(NmCommandBufferStatus::Error, "batch_sub: " + run_err);
+@@ -5059,6 +5934,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
                              push_unique_alias(written_aliases, t->host_alias_va());
                          }
                      }
@@ -2539,7 +2815,7 @@ index 6858d52..67182bf 100644
                  } else {
                      for (auto &t : op.render_pass.shadow_writes) {
                          if (t && !t->has_gpu_rot_backing()) t->sync_shadow_out();
-@@ -5070,6 +5892,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+@@ -5070,6 +5946,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
                              push_unique_alias(written_aliases, t->host_alias_va());
                          }
                      }
@@ -2547,7 +2823,7 @@ index 6858d52..67182bf 100644
                      if (op.render_pass.pass.visibility_result_buffer) {
                          const auto &oq_buf = op.render_pass.pass.visibility_result_buffer;
                          (void)oq_buf->sync_gpu_to_cpu(0u, oq_buf->allocation().size_bytes);
-@@ -5145,6 +5968,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+@@ -5145,6 +6022,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
                          push_unique_alias(dirty_aliases, t->host_alias_va());
                      }
                  }
@@ -2555,7 +2831,15 @@ index 6858d52..67182bf 100644
                  if (!dirty_aliases.empty()) {
                      (void)be.sync_dirty_aliases(dirty_aliases.data(), static_cast<uint32_t>(dirty_aliases.size()));
                  }
-@@ -5195,6 +6019,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+@@ -5173,6 +6051,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+                 }
+                 flush_arena_to_gpu();
+                 if (!be.submit_compute(arena, cs_out, run_err)) {
++                    dev_->mark_tiler_heap_dirty();
+                     finish_with_status(NmCommandBufferStatus::Error, run_err);
+                     return;
+                 }
+@@ -5195,6 +6074,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
                          push_unique_alias(written_aliases, t->host_alias_va());
                      }
                  }
@@ -2563,7 +2847,7 @@ index 6858d52..67182bf 100644
                  if (!written_aliases.empty()) {
                      (void)be.sync_written_aliases(written_aliases.data(), static_cast<uint32_t>(written_aliases.size()));
                  }
-@@ -5248,6 +6073,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+@@ -5248,6 +6128,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
                          }
                      }
                  }
@@ -2571,7 +2855,15 @@ index 6858d52..67182bf 100644
                  if (!dirty_aliases.empty()) {
                      (void)be.sync_dirty_aliases(dirty_aliases.data(), static_cast<uint32_t>(dirty_aliases.size()));
                  }
-@@ -5375,6 +6201,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+@@ -5317,6 +6198,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
+                 }
+                 flush_arena_to_gpu();
+                 if (!be.submit_render(arena, rp_out, run_err)) {
++                    dev_->mark_tiler_heap_dirty();
+                     finish_with_status(NmCommandBufferStatus::Error, run_err);
+                     return;
+                 }
+@@ -5375,6 +6257,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
                          push_unique_alias(written_aliases, t->host_alias_va());
                      }
                  }
@@ -2579,7 +2871,7 @@ index 6858d52..67182bf 100644
                  if (!written_aliases.empty()) {
                      (void)be.sync_written_aliases(written_aliases.data(), static_cast<uint32_t>(written_aliases.size()));
                  }
-@@ -5412,7 +6239,9 @@ NmMaliQueueState::~NmMaliQueueState() {
+@@ -5412,7 +6295,9 @@ NmMaliQueueState::~NmMaliQueueState() {
          if (wls_bo.handle) { be.free_bo(wls_bo); wls_bo = {}; }
          if (geom_buf_bo.handle) { be.free_bo(geom_buf_bo); geom_buf_bo = {}; }
          if (sample_pos_bo.handle) { be.free_bo(sample_pos_bo); sample_pos_bo = {}; }
@@ -2590,7 +2882,7 @@ index 6858d52..67182bf 100644
          arena_shadow_buf.clear();
          arena_shadow_buf.shrink_to_fit();
      }
-@@ -5485,22 +6314,171 @@ uint64_t NmMaliQueueState::ensure_wls_bo_on_worker(uint64_t required_bytes) {
+@@ -5485,22 +6370,174 @@ uint64_t NmMaliQueueState::ensure_wls_bo_on_worker(uint64_t required_bytes) {
  
  NmGpuAllocation *NmMaliQueueState::ensure_arena_bo_on_worker(uint64_t required_bytes) {
      if (required_bytes == 0u || !dev) return nullptr;
@@ -2713,6 +3005,9 @@ index 6858d52..67182bf 100644
 +                    uint32_t grp_state = 0u;
 +                    std::string wait_err;
 +                    const bool ok = be.wait_batch_fence(cur.fence, 5000000000ULL, grp_state, wait_err);
++                    if (!ok) {
++                        st->dev->mark_tiler_heap_dirty();
++                    }
 +                    if (ok) {
 +                        for (auto &t : cur.iosurface_writes) {
 +                            if (!t) continue;
@@ -2772,7 +3067,7 @@ index 6858d52..67182bf 100644
  }
  
  uint64_t NmMaliQueueState::reserve_slot(const std::shared_ptr<NmMaliCommandBuffer> &cb) {
-@@ -5628,6 +6606,20 @@ NmMaliCommandQueue::~NmMaliCommandQueue() {
+@@ -5628,6 +6665,20 @@ NmMaliCommandQueue::~NmMaliCommandQueue() {
              to_join.join();
          }
      }
@@ -2793,11 +3088,43 @@ index 6858d52..67182bf 100644
  }
  
  std::shared_ptr<NmMaliCommandBuffer> NmMaliCommandQueue::new_command_buffer() {
-@@ -5912,19 +6904,67 @@ uint64_t NmMaliDevice::ensure_tiler_heap_desc_bo() {
+@@ -5912,19 +6963,101 @@ uint64_t NmMaliDevice::ensure_tiler_heap_desc_bo() {
      return out_va;
  }
  
 -std::shared_ptr<NmGpuScratchBo> NmMaliDevice::acquire_tls_scratch_bo(uint64_t required_bytes) {
++bool NmMaliDevice::recover_tiler_heap_if_dirty() {
++    if (!tiler_heap_dirty_.load(std::memory_order_acquire)) {
++        return false;
++    }
++    std::lock_guard<std::mutex> lk(tiler_heap_desc_mu_);
++    if (!tiler_heap_dirty_.exchange(false, std::memory_order_acq_rel)) {
++        return false;
++    }
++    if (!backend_) {
++        return false;
++    }
++    if (!backend_->recreate_tiler_heap()) {
++        /* Retry on next submit if transient kernel OOM prevented heap recreation. */
++        tiler_heap_dirty_.store(true, std::memory_order_release);
++        return false;
++    }
++    if (tiler_heap_desc_bo_.handle != 0u && tiler_heap_desc_bo_.cpu_ptr != nullptr) {
++        const uint64_t first_chunk = backend_->tiler_first_chunk_va();
++        const uint32_t chunk_sz = backend_->tiler_chunk_size();
++        if (first_chunk != 0u && chunk_sz >= (128u * 1024u)) {
++            NmMaliGpuArena th_arena{};
++            uint64_t out_va = 0u;
++            if (nm_mali_arena_init(&th_arena, tiler_heap_desc_bo_.cpu_ptr,
++                                   tiler_heap_desc_bo_.gpu_va, tiler_heap_desc_bo_.size_bytes) == NM_MALI_CSF_OK &&
++                nm_mali_csf_emit_tiler_heap_desc(&th_arena, first_chunk, chunk_sz, &out_va) == NM_MALI_CSF_OK) {
++                (void)backend_->sync_cpu_to_gpu(tiler_heap_desc_bo_, 0u, th_arena.used);
++            }
++        }
++    }
++    return true;
++}
++
 +static uint64_t nm_scratch_now_ns() {
 +    return static_cast<uint64_t>(
 +        std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -2839,12 +3166,15 @@ index 6858d52..67182bf 100644
 +
 +std::shared_ptr<NmGpuScratchBo> NmMaliDevice::acquire_tls_scratch_bo(uint64_t required_bytes,
 +                                                                     uint64_t per_core_bytes,
-+                                                                     uint32_t core_id_range) {
++                                                                     uint32_t core_id_range,
++                                                                     uint32_t stride_thread_bytes) {
      if (required_bytes == 0u || !backend_) return nullptr;
      std::lock_guard<std::mutex> lk(scratch_bo_mu_);
 +    last_tls_use_ns_ = nm_scratch_now_ns();
      if (tls_scratch_bo_ && tls_scratch_bo_->bo.handle != 0u &&
-         tls_scratch_bo_->bo.size_bytes >= required_bytes) {
+-        tls_scratch_bo_->bo.size_bytes >= required_bytes) {
++        tls_scratch_bo_->bo.size_bytes >= required_bytes &&
++        (stride_thread_bytes == 0u || tls_scratch_bo_->tls_stride_thread_bytes >= stride_thread_bytes)) {
          return tls_scratch_bo_;
      }
 +    auto do_alloc = [&](NmGpuAllocation &out_bo) -> bool {
@@ -2864,11 +3194,12 @@ index 6858d52..67182bf 100644
                  return nullptr;
              }
          } else {
-@@ -5934,13 +6974,18 @@ std::shared_ptr<NmGpuScratchBo> NmMaliDevice::acquire_tls_scratch_bo(uint64_t re
+@@ -5934,13 +7067,19 @@ std::shared_ptr<NmGpuScratchBo> NmMaliDevice::acquire_tls_scratch_bo(uint64_t re
      auto holder = std::make_shared<NmGpuScratchBo>();
      holder->backend = backend_;
      holder->bo = bo;
 -    tls_scratch_bo_ = holder;
++    holder->tls_stride_thread_bytes = stride_thread_bytes;
 +    /* Only retain small scratch BOs persistently across idle periods; huge Mali G925 TLS
 +     * allocations (64-448 MiB) are freed automatically when the owning command buffer completes! */
 +    if (bo.size_bytes <= max_cached_scratch_bytes_) {
@@ -2884,7 +3215,7 @@ index 6858d52..67182bf 100644
      if (wls_scratch_bo_ && wls_scratch_bo_->bo.handle != 0u &&
          wls_scratch_bo_->bo.size_bytes >= required_bytes) {
          return wls_scratch_bo_;
-@@ -5959,7 +7004,9 @@ std::shared_ptr<NmGpuScratchBo> NmMaliDevice::acquire_wls_scratch_bo(uint64_t re
+@@ -5959,7 +7098,9 @@ std::shared_ptr<NmGpuScratchBo> NmMaliDevice::acquire_wls_scratch_bo(uint64_t re
      auto holder = std::make_shared<NmGpuScratchBo>();
      holder->backend = backend_;
      holder->bo = bo;
@@ -2895,7 +3226,7 @@ index 6858d52..67182bf 100644
      return holder;
  }
  
-@@ -6198,11 +7245,10 @@ std::shared_ptr<NmMaliBuffer> NmMaliDevice::new_buffer_no_copy(void *host_ptr, u
+@@ -6198,11 +7339,10 @@ std::shared_ptr<NmMaliBuffer> NmMaliDevice::new_buffer_no_copy(void *host_ptr, u
      const uint64_t import_bytes = align_up_u64(page_off + length, 4096u);
  
      NmGpuAllocation bo{};
@@ -2911,7 +3242,7 @@ index 6858d52..67182bf 100644
              (void)backend_->sync_cpu_to_gpu(bo, page_off, length);
          }
          return std::make_shared<NmMaliBuffer>(shared_from_this(), bo, length, page_off, nullptr, std::move(deallocator));
-@@ -6248,7 +7294,7 @@ std::shared_ptr<NmMaliTexture> NmMaliDevice::new_texture(const NmTextureDescript
+@@ -6248,7 +7388,7 @@ std::shared_ptr<NmMaliTexture> NmMaliDevice::new_texture(const NmTextureDescript
                                                1u, 1u, 1u, NM_MALI_CSF_TILING_AFBC_16X16, &ex) == NM_MALI_CSF_OK) {
              uint64_t bytes = align_up_u64(ex.total_bytes, 4096u);
              NmGpuAllocation bo{};
@@ -2920,7 +3251,7 @@ index 6858d52..67182bf 100644
                  err = "newTexture(AFBC): failed to allocate AFBC BO";
                  return nullptr;
              }
-@@ -6334,6 +7380,141 @@ std::shared_ptr<NmMaliTexture> NmMaliDevice::new_texture_from_iosurface(
+@@ -6334,6 +7474,141 @@ std::shared_ptr<NmMaliTexture> NmMaliDevice::new_texture_from_iosurface(
          iosurface_id, std::move(seed_reader), is_scanout, err);
  }
  
@@ -3062,7 +3393,7 @@ index 6858d52..67182bf 100644
  void NmMaliDevice::clear_iosurface_bo_cache() {
      std::vector<std::shared_ptr<NmImportedIosurfaceBo>> evicted;
      {
-@@ -6391,7 +7572,8 @@ bool NmMaliDevice::purge_idle_iosurface_bo_cache() {
+@@ -6391,7 +7666,8 @@ bool NmMaliDevice::purge_idle_iosurface_bo_cache() {
          }
      }
      const bool slab_purged = purge_idle_small_buf_slabs();
@@ -3072,7 +3403,7 @@ index 6858d52..67182bf 100644
      /* Free evicted idle BOs outside cache locks (active weak_ptrs stay intact!) */
      evicted.clear();
      yevicted.clear();
-@@ -6426,6 +7608,16 @@ bool NmMaliDevice::alloc_bo_gpu_only_with_oom_retry(uint64_t size, uint64_t alig
+@@ -6426,6 +7702,16 @@ bool NmMaliDevice::alloc_bo_gpu_only_with_oom_retry(uint64_t size, uint64_t alig
      return false;
  }
  
@@ -3089,7 +3420,7 @@ index 6858d52..67182bf 100644
  std::shared_ptr<NmMaliTexture> NmMaliDevice::new_texture_from_ycbcr_iosurface(
      const NmYcbcrFormatSpec &ycbcr_spec,
      NmYcbcrMatrix matrix,
-@@ -6847,7 +8039,14 @@ std::shared_ptr<NmMaliHeap> NmMaliDevice::new_heap(uint64_t size, NmStorageMode
+@@ -6847,7 +8133,14 @@ std::shared_ptr<NmMaliHeap> NmMaliDevice::new_heap(uint64_t size, NmStorageMode
      }
      const uint64_t aligned = align_up_u64(size, 4096u);
      NmGpuAllocation bo{};
@@ -3105,7 +3436,7 @@ index 6858d52..67182bf 100644
          err = "newHeap: backend alloc_bo failed";
          return nullptr;
      }
-@@ -7593,6 +8792,66 @@ std::shared_ptr<NmUploadedShaderBo> NmMaliDevice::get_empty_depth_only_fs(std::s
+@@ -7593,6 +8886,66 @@ std::shared_ptr<NmUploadedShaderBo> NmMaliDevice::get_empty_depth_only_fs(std::s
      return empty_depth_only_fs_;
  }
  
