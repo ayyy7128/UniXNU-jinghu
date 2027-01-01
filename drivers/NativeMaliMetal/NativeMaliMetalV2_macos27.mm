@@ -116,7 +116,33 @@ bool isBackboarddProcess() {
     return prog && (strcmp(prog, "WindowServer") == 0 || strcmp(prog, "backboardd") == 0);
 }
 
+bool isFlutterProcess() {
+    static std::atomic<bool> sFound{false};
+    static std::atomic<uint32_t> sCheckedImageCount{0u};
+    if (__builtin_expect(sFound.load(std::memory_order_acquire), 0)) {
+        return true;
+    }
+    const uint32_t imgCount = _dyld_image_count();
+    if (__builtin_expect(imgCount == sCheckedImageCount.load(std::memory_order_acquire), 1)) {
+        return false;
+    }
+    bool found = false;
+    for (uint32_t i = 0u; i < imgCount; ++i) {
+        const char *name = _dyld_get_image_name(i);
+        if (name && strstr(name, "FlutterMacOS") != nullptr) {
+            found = true;
+            break;
+        }
+    }
+    if (found) {
+        sFound.store(true, std::memory_order_release);
+    }
+    sCheckedImageCount.store(imgCount, std::memory_order_release);
+    return found;
+}
+
 bool isHeavyGpuAppProcess() {
+    if (isFlutterProcess()) return true;
     const char *prog = getprogname();
     if (!prog) return false;
     return strcmp(prog, "Safari") == 0 ||
@@ -6229,7 +6255,7 @@ static char sNmv2MemoryReleaseKey;
                                          16ULL << 20, 32u,
                                          64ULL << 20, 4u);
     } else {
-        backend->configure_memory_budget(1u * 1024u * 1024u, 2u, 8u,
+        backend->configure_memory_budget(2u * 1024u * 1024u, 2u, 16u,
                                          8ULL << 20, 24u,
                                          32ULL << 20, 2u);
     }
@@ -6636,6 +6662,50 @@ static bool nmv2IsCallerInAppleMetalOpenGLRenderer(void *retAddr) {
     return (foundLo != 0u && addr >= foundLo && addr < foundHi);
 }
 
+static bool nmv2IsCallerInFlutterMacOS(void *retAddr) {
+    if (!retAddr) return false;
+#if __has_feature(ptrauth_calls)
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(ptrauth_strip(retAddr, ptrauth_key_return_address));
+#else
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(retAddr);
+#endif
+    static std::atomic<uintptr_t> sFlTextLo{0u};
+    static std::atomic<uintptr_t> sFlTextHi{0u};
+    static std::atomic<uint32_t> sFlCheckedImageCount{0u};
+
+    const uintptr_t lo = sFlTextLo.load(std::memory_order_acquire);
+    const uintptr_t hi = sFlTextHi.load(std::memory_order_relaxed);
+    if (__builtin_expect(lo != 0u && addr >= lo && addr < hi, 0)) {
+        return true;
+    }
+    const uint32_t imgCount = _dyld_image_count();
+    if (__builtin_expect(imgCount == sFlCheckedImageCount.load(std::memory_order_acquire), 1)) {
+        return false;
+    }
+    uintptr_t foundLo = 0u, foundHi = 0u;
+    for (uint32_t i = 0u; i < imgCount; ++i) {
+        const char *name = _dyld_get_image_name(i);
+        if (name && strstr(name, "FlutterMacOS") != nullptr) {
+            const auto *hdr = reinterpret_cast<const struct mach_header_64 *>(_dyld_get_image_header(i));
+            if (hdr) {
+                unsigned long sz = 0;
+                uint8_t *seg = getsegmentdata(hdr, "__TEXT", &sz);
+                if (seg && sz > 0) {
+                    foundLo = reinterpret_cast<uintptr_t>(seg);
+                    foundHi = foundLo + static_cast<uintptr_t>(sz);
+                }
+            }
+            break;
+        }
+    }
+    if (foundLo != 0u) {
+        sFlTextHi.store(foundHi, std::memory_order_relaxed);
+        sFlTextLo.store(foundLo, std::memory_order_release);
+    }
+    sFlCheckedImageCount.store(imgCount, std::memory_order_release);
+    return (foundLo != 0u && addr >= foundLo && addr < foundHi);
+}
+
 __attribute__((constructor)) static void nmv2EarlyMacos27EnvInit(void) {
     char bargs[1024];
     const bool haveArgs = readKernelBootArgs(bargs, sizeof(bargs));
@@ -6671,6 +6741,13 @@ __attribute__((constructor)) static void nmv2EarlyMacos27EnvInit(void) {
     case MTLGPUFamilyMac2:
     case MTLGPUFamilyMetal3:
         return YES;
+    case MTLGPUFamilyApple2:
+        /* Flutter Impeller (allocator_mtl.mm:DeviceSupportsDeviceTransientTargets) gates
+         * MTLStorageModeMemoryless on Apple2 (as well as TBDR framebuffer fetch and ETC2/ASTC,
+         * all natively supported by NativeMaliMetal on Valhall v13). Scoping strictly to
+         * FlutterMacOS callers eliminates 156 MiB/frame transient MSAA4 Private BO churn
+         * while keeping QuartzCore/RenderBox/CoreImage on the proven Mac1/Mac2 envelope. */
+        return nmv2IsCallerInFlutterMacOS(retAddr) ? YES : NO;
     case MTLGPUFamilyApple3:
         return isBackboarddProcess() ? YES : NO;
     default:
