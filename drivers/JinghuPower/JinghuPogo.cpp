@@ -37,10 +37,10 @@ uint32_t jinghu_backlight_is_display_blank(void) __attribute__((weak_import));
 extern const uint8_t  jinghu_fw_nanosic_mcu[];
 extern const uint32_t jinghu_fw_nanosic_mcu_sz;
 
-/* NativeHidInput Pogo sink (Report 1 keyboard, Report 2 consumer, Report 5 pointer) */
+/* NativeHidInput Pogo keyboard, consumer and multitouch reports. */
 void native_pogo_publish_keyboard(uint8_t modifiers, const uint8_t keys6[6]) __attribute__((weak_import));
 void native_pogo_publish_consumer(uint16_t usage) __attribute__((weak_import));
-void native_pogo_publish_pointer(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel_v, int8_t wheel_h) __attribute__((weak_import));
+void native_pogo_publish_touchpad(const uint8_t *packet) __attribute__((weak_import));
 
 volatile uint32_t jinghu_pogo_stage    = 0u; /* 0=off,1=mapped,2=rails,3=i2c,4=rom,5=fw_ok,6=running */
 volatile uint32_t jinghu_pogo_attached = 0u;
@@ -541,13 +541,6 @@ static void sendHandshake()
     (void)i2cWriteRaw(gPogo.txCmd, xring_kbd_build_query_attach(gPogo.txCmd, wr));
 }
 
-static inline int8_t clampS8(int32_t v)
-{
-    if (v > 127) return 127;
-    if (v < -127) return -127;
-    return static_cast<int8_t>(v);
-}
-
 static void sinkOnKeyboard(void *, uint8_t mod, const uint8_t keys[6])
 {
     if (&native_pogo_publish_keyboard != nullptr) {
@@ -564,12 +557,10 @@ static void sinkOnConsumer(void *, uint16_t u0, uint16_t)
     }
 }
 
-static void sinkOnPointer(void *, uint8_t btn, int16_t dx, int16_t dy, int8_t wv, int8_t wh)
+static void sinkOnTouchpad(void *, const uint8_t *packet)
 {
-    if (&native_pogo_publish_pointer != nullptr) {
-        native_pogo_publish_pointer(btn, clampS8(dx), clampS8(dy), wv, wh);
-        gPogo.tpPkts++;
-    }
+    gPogo.tpPkts++;
+    if (&native_pogo_publish_touchpad != nullptr) native_pogo_publish_touchpad(packet);
 }
 
 static void sinkOnAttach(void *, bool attached)
@@ -585,6 +576,7 @@ static void sinkOnAttach(void *, bool attached)
         uint8_t z[6] = {};
         native_pogo_publish_keyboard(0u, z);
     }
+    if (!attached && &native_pogo_publish_touchpad != nullptr) native_pogo_publish_touchpad(nullptr);
 }
 
 static xring_kbd_sink_t makePogoSink()
@@ -592,7 +584,7 @@ static xring_kbd_sink_t makePogoSink()
     xring_kbd_sink_t sink{};
     sink.on_keyboard       = sinkOnKeyboard;
     sink.on_consumer       = sinkOnConsumer;
-    sink.on_pointer        = sinkOnPointer;
+    sink.on_touchpad27     = sinkOnTouchpad;
     sink.on_attach_changed = sinkOnAttach;
     return sink;
 }

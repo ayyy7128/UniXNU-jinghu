@@ -1114,3 +1114,24 @@ index f48b99a..326e67e 100644
  int nw_wifi_scan_frequencies(const uint8_t *ssid, size_t len, const uint32_t *mhz, size_t count);
  int nw_wifi_bss_count(void);
  int nw_wifi_bss_get(int i, struct nw_bss_info *out);                     /* 0 on success; age_ms is taken at this call: the time since the
+diff --git a/drivers/XringKeyboard/XringKbdPogoCore.h b/drivers/XringKeyboard/XringKbdPogoCore.h
+--- a/drivers/XringKeyboard/XringKbdPogoCore.h
++++ b/drivers/XringKeyboard/XringKbdPogoCore.h
+@@ -1181,4 +1181,5 @@
+     void (*on_vendor)(void *ctx, const uint8_t *pkt, uint32_t len);
+     void (*on_auth_event)(void *ctx, uint8_t cmd); /* 0x24, 0x31, 0x32 */
+     void *ctx;
++    void (*on_touchpad27)(void *ctx, const uint8_t pkt[XRING_KBD_PKT_TOUCHPAD_LEN]);
+ } xring_kbd_sink_t;
+@@ -1880,7 +1881,10 @@
+             if (left < XRING_KBD_PKT_TOUCHPAD_LEN) break;
+             st->tp_events++;
+             sub_count++;
+-            if (st->input_enabled) {
++            if (st->input_enabled && sink != NULL && sink->on_touchpad27 != NULL) {
++                xring_kbd_trace_push(st, 't');
++                sink->on_touchpad27(sink->ctx, p);
++            } else if (st->input_enabled) {
+                 xring_kbd_tp_frame_t tp;
+                 if (xring_kbd_decode_tp27(p, cfg, &tp) == 0) {
+                     xring_kbd_trace_push(st, 't');

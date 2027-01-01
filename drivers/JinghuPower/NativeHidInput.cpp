@@ -9,7 +9,9 @@
 #else
 #include "OriginalHidDeviceABI.h"
 #endif
+#include "JinghuPogoMT2.h"
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <mach/mach_time.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <libkern/c++/OSString.h>
@@ -113,7 +115,7 @@ static const unsigned char stylusDescriptor[]={
       0xc0,          //   End Collection
     0xc0             // End Collection
 };
-// Pogo Magnetic Keyboard + Consumer + Trackpad Pointer descriptor (Nanosic WN8030)
+// Pogo Magnetic Keyboard + Consumer descriptor (Nanosic WN8030)
 static const unsigned char pogoDescriptor[]={
     // Report 1 (9B): Standard Boot Keyboard
     0x05,0x01,0x09,0x06,0xa1,0x01,0x85,0x01,
@@ -125,17 +127,12 @@ static const unsigned char pogoDescriptor[]={
     0x05,0x0c,0x09,0x01,0xa1,0x01,0x85,0x02,
       0x15,0x00,0x26,0xff,0x03,0x19,0x00,0x2a,0xff,0x03,0x75,0x10,0x95,0x01,0x81,0x00,
     0xc0,
-    // Report 5 (6B): Relative Pointer + Vertical/Horizontal Scroll
-    0x05,0x01,0x09,0x02,0xa1,0x01,0x85,0x05,
-      0x09,0x01,0xa1,0x00,
-        0x05,0x09,0x19,0x01,0x29,0x03,0x15,0x00,0x25,0x01,0x75,0x01,0x95,0x03,0x81,0x02,
-        0x75,0x05,0x95,0x01,0x81,0x03,
-        0x05,0x01,0x09,0x30,0x09,0x31,0x09,0x38,0x15,0x81,0x25,0x7f,0x75,0x08,0x95,0x03,0x81,0x06,
-        0x05,0x0c,0x0a,0x38,0x02,0x15,0x81,0x25,0x7f,0x75,0x08,0x95,0x01,0x81,0x06,
-      0xc0,
-    0xc0
 };
+static_assert(sizeof(pogoDescriptor) == 70, "Pogo keyboard and consumer descriptor");
+
 static class NativeHidInput *volatile gPogoHidInstance = nullptr;
+static class NativeHidInput *volatile gPogoTrackpad = nullptr;
+static Mt2TouchState gPogoTrackpadTouch;
 // Edge contacts (int-163). A contact that starts within ~3 mm of a panel edge carries kIOHIDDigitizerEventFromEdgeTip (0x800) in its
 // finger events' event mask for its whole life, as Apple's multitouch stack reports it (MultitouchHID). UIKit derives UITouch's edge
 // type from that bit alone (_UIEventHIDTouchEdgeTypeForHIDEvent: 0x800/0x1000/0x2000/0x40000 -> 1..4), and every screen-edge
@@ -358,6 +355,8 @@ class NativeHidInput : public IOHIDDevice {
     int prevIds[TOUCH_FINGERS]={-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
     int prevX[TOUCH_FINGERS]={},prevY[TOUCH_FINGERS]={};
     bool touchRetry=false;
+    bool trackpadOnly=false;
+    uint8_t mt2Request=0;
     static unsigned transformCoordinate(int value,int maximum) {
         if(value<0)value=0;if(value>=maximum)value=maximum-1;
         return (unsigned)((long long)value*32767/(maximum-1));
@@ -590,6 +589,32 @@ public:
     void setPowerKeyOnly() {powerKeyOnly=true;}
     void setStylusOnly() {stylusOnly=true;}
     void setPogoOnly() {pogoOnly=true;}
+    void setTrackpadOnly() {trackpadOnly=true;}
+#if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
+    IOReturn getReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits options) override {
+        if (!trackpadOnly) return IOHIDDevice::getReport(report, type, options);
+        if (!report) return kIOReturnBadArgument;
+        uint8_t ack[5];
+        const auto request = __atomic_load_n(&mt2Request, __ATOMIC_ACQUIRE);
+        const auto reply = mt2_feature_reply(static_cast<uint8_t>(options), request, ack);
+        if (!reply.size) return kIOReturnSuccess;
+        const auto capacity = report->getLength();
+        const auto length = capacity < reply.size ? capacity : reply.size;
+        return report->writeBytes(0, reply.bytes, length) == length
+            ? kIOReturnSuccess : kIOReturnIOError;
+    }
+    IOReturn setReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits options) override {
+        if (!trackpadOnly) return IOHIDDevice::setReport(report, type, options);
+        if (static_cast<uint8_t>(options) == 1u) {
+            uint8_t raw[2];
+            if (!report || report->readBytes(0, raw, sizeof(raw)) != sizeof(raw)) {
+                return kIOReturnBadArgument;
+            }
+            __atomic_store_n(&mt2Request, raw[1], __ATOMIC_RELEASE);
+        }
+        return kIOReturnSuccess;
+    }
+#endif
     static IOReturn pogoSubmitAction(OSObject *owner,void *arg0,void *arg1,void *,void *) {
         NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);
         if(!self || !arg0)return kIOReturnSuccess;
@@ -609,12 +634,13 @@ public:
         if (stylusOnly || touchOnly) return OSString::withCString("Virtual");
 #endif
         if (stylusOnly) return OSString::withCString("SPI");
-        if (pogoOnly) return OSString::withCString("I2C");
+        if (pogoOnly || trackpadOnly) return OSString::withCString("I2C");
         return OSString::withCString(touchOnly?"SPI":"Virtual");
     }
     OSString *newProductString() const override {
         if (powerKeyOnly) return OSString::withCString("Native Consumer Power/Volume Keys");
         if (stylusOnly) return OSString::withCString("Xiaomi Focus Pen Digitizer");
+        if (trackpadOnly) return OSString::withCString(mt2_product);
         if (pogoOnly) return OSString::withCString("Xiaomi Pad Keyboard Cover (WN8030)");
         return OSString::withCString(touchOnly?"Offline touch digitizer":"Offline HID input probe");
     }
@@ -626,6 +652,11 @@ public:
         }
         if (stylusOnly) {
             *out = IOBufferMemoryDescriptor::withBytes(stylusDescriptor,sizeof stylusDescriptor,kIODirectionNone);
+            return *out ? kIOReturnSuccess : kIOReturnNoMemory;
+        }
+        if (trackpadOnly) {
+            *out = IOBufferMemoryDescriptor::withBytes(mt2_rodata.report_desc,
+                sizeof(mt2_rodata.report_desc), kIODirectionNone);
             return *out ? kIOReturnSuccess : kIOReturnNoMemory;
         }
         if (pogoOnly) {
@@ -704,6 +735,17 @@ public:
             if (&native_stylus_set_sink) native_stylus_set_sink(&NativeHidInput::stylusNotify,this);
             return true;
         }
+        if (trackpadOnly) {
+            const auto *base = reinterpret_cast<const char *>(&mt2_rodata);
+            for (const auto &prop : mt2_rodata.prop_tab) {
+                setProperty(base + prop.key_off, static_cast<unsigned long long>(prop.val), 32);
+            }
+            setProperty(mt2_rodata.s_BuiltIn, true);
+            setProperty(mt2_rodata.s_Manufacturer, mt2_rodata.s_AppleInc);
+            if (!IOHIDDevice::start(provider)) return false;
+            __atomic_store_n(&gPogoTrackpad, this, __ATOMIC_RELEASE);
+            return true;
+        }
         if (pogoOnly) {
             setProperty("Built-In",true);
             setProperty("PrimaryUsagePage",(unsigned long long)0x01,32);
@@ -757,11 +799,17 @@ public:
             unsigned pogoEn = 1u;
             (void)PE_parse_boot_argn("jinghu-pogo", &pogoEn, sizeof(pogoEn));
             if (pogoEn != 0u && provider) {
-                NativeHidInput *pogo = new NativeHidInput;
-                if (pogo) {
-                    pogo->setPogoOnly();
-                    bool pOk = pogo->init() && pogo->attach(provider) && pogo->start(provider);
-                    if (!pOk) { pogo->detach(provider); OSSafeReleaseNULL(pogo); }
+                for (unsigned device = 0; device < 2; ++device) {
+                    NativeHidInput *pogo = new NativeHidInput;
+                    if (!pogo) continue;
+                    if (device == 0) pogo->setPogoOnly();
+                    else pogo->setTrackpadOnly();
+                    if (!pogo->init() || !pogo->attach(provider)) {
+                        pogo->release();
+                    } else if (!pogo->start(provider)) {
+                        pogo->detach(provider);
+                        pogo->release();
+                    }
                 }
             }
         }
@@ -782,6 +830,11 @@ public:
         }
         if (stylusOnly) {
             if (&native_stylus_set_sink) native_stylus_set_sink(nullptr,nullptr);
+            IOHIDDevice::stop(provider);
+            return;
+        }
+        if (trackpadOnly) {
+            __atomic_store_n(&gPogoTrackpad, nullptr, __ATOMIC_RELEASE);
             IOHIDDevice::stop(provider);
             return;
         }
@@ -814,11 +867,14 @@ extern "C" void native_pogo_publish_consumer(uint16_t usage) {
     uint8_t rep[3] = { 2u, static_cast<uint8_t>(usage & 0xFFu), static_cast<uint8_t>((usage >> 8) & 0xFFu) };
     p->dispatchPogoReport(rep, sizeof(rep));
 }
-extern "C" void native_pogo_publish_pointer(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel_v, int8_t wheel_h) {
-    NativeHidInput *p = __atomic_load_n(&gPogoHidInstance, __ATOMIC_ACQUIRE);
+static void sendPogoTrackpadReport(void *device, const void *report, uint32_t len) {
+    static_cast<NativeHidInput *>(device)->dispatchPogoReport(
+        static_cast<const uint8_t *>(report), len);
+}
+extern "C" void native_pogo_publish_touchpad(const uint8_t *packet) {
+    NativeHidInput *p = __atomic_load_n(&gPogoTrackpad, __ATOMIC_ACQUIRE);
     if (!p) return;
-    uint8_t rep[6] = { 5u, static_cast<uint8_t>(buttons & 0x07u),
-                       static_cast<uint8_t>(dx), static_cast<uint8_t>(dy),
-                       static_cast<uint8_t>(wheel_v), static_cast<uint8_t>(wheel_h) };
-    p->dispatchPogoReport(rep, sizeof(rep));
+    uint64_t ns;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    mt2_publish_tp27(&gPogoTrackpadTouch, p, packet, ns, sendPogoTrackpadReport);
 }
