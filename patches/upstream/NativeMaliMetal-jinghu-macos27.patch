@@ -903,7 +903,7 @@ index 9e149df..d5ddc8e 100644
      std::atomic<uint64_t> gpu_private_submits_{0u};
      std::atomic<bool> chain_l2_hot_supported_{true};
 diff --git a/runtime/include/nm_mali_runtime.hpp b/runtime/include/nm_mali_runtime.hpp
-index 533af1e..1664282 100644
+index 533af1e..b35a4e6 100644
 --- a/runtime/include/nm_mali_runtime.hpp
 +++ b/runtime/include/nm_mali_runtime.hpp
 @@ -116,6 +116,8 @@ public:
@@ -1076,7 +1076,20 @@ index 533af1e..1664282 100644
      void set_iosurface_idle_trim_policy(uint64_t ttl_us,
                                          size_t warm_entries,
                                          uint64_t warm_bytes,
-@@ -2424,9 +2480,12 @@ public:
+@@ -2086,6 +2142,12 @@ public:
+     }
+     void note_scanout_fence() { scanout_fences_.fetch_add(1u); }
+     void set_scanout_m3_pin_enabled(bool enabled) { scanout_pin_ring_.set_enabled(enabled); }
++    void set_compositor_process(bool enabled) {
++        is_compositor_process_.store(enabled, std::memory_order_release);
++    }
++    bool is_compositor_process() const {
++        return is_compositor_process_.load(std::memory_order_acquire);
++    }
+     bool scanout_m3_pin_enabled() const { return scanout_pin_ring_.enabled(); }
+     void set_scanout_real_filter_enabled(bool enabled) {
+         scanout_real_filter_.store(enabled, std::memory_order_release);
+@@ -2424,9 +2486,12 @@ public:
      /* Device-persistent Mali v13 TILER_HEAP descriptor (1:1 with backend tiler_heap_ctx_va,
       * initialized once and mutated in-place by Mali CSF hardware across all queues & render passes). */
      uint64_t ensure_tiler_heap_desc_bo();
@@ -1090,7 +1103,15 @@ index 533af1e..1664282 100644
      std::shared_ptr<NmGpuScratchBo> acquire_wls_scratch_bo(uint64_t required_bytes);
  
      /* Resource-level synchronization for -[MTLResource waitUntilComplete] (QuartzCore wait_for_surface)
-@@ -2661,6 +2720,7 @@ private:
+@@ -2565,6 +2630,7 @@ private:
+     std::atomic<uint64_t> next_scanout_cmd_id_{0u};
+     NmScanoutDpuPinRing scanout_pin_ring_{true, nullptr};
+     std::atomic<bool> scanout_real_filter_{true};
++    std::atomic<bool> is_compositor_process_{false};
+     std::unordered_set<uint64_t> confirmed_real_scanout_keys_;
+     std::atomic<bool> scanout_async_submit_{false};
+     std::atomic<bool> scanout_pipeline_opt_{true};
+@@ -2661,6 +2727,7 @@ private:
      std::atomic<uint64_t> rotated_gpu_blits_{0u};
  
      NmGpuAllocation tiler_heap_desc_bo_{};
@@ -1098,7 +1119,7 @@ index 533af1e..1664282 100644
  
      std::shared_ptr<NmGpuScratchBo> tls_scratch_bo_;
      std::shared_ptr<NmGpuScratchBo> wls_scratch_bo_;
-@@ -2705,6 +2765,8 @@ private:
+@@ -2705,6 +2772,8 @@ private:
       * while preserving bounded 32-entry handle pressure & Wave 2.4 eviction parity! */
      static constexpr size_t kIosurfIdleMaxEntries = 32u;
      static constexpr uint64_t kIosurfIdleMaxBytes = 192ULL * 1024ULL * 1024ULL;
@@ -1419,10 +1440,52 @@ index 801527a..0ab7ddc 100644
      if (spec.bit_depth == NmYcbcrBitDepth::Bits8) {
          if (uint64_t(src.plane0_bpr) < uint64_t(eff_w) ||
 diff --git a/runtime/src/nm_mali_cmdbuf.cpp b/runtime/src/nm_mali_cmdbuf.cpp
-index ddd1925..b51da30 100644
+index ddd1925..ce926ca 100644
 --- a/runtime/src/nm_mali_cmdbuf.cpp
 +++ b/runtime/src/nm_mali_cmdbuf.cpp
-@@ -212,6 +212,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(
+@@ -108,6 +108,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(
+     size_t cur_seg_ops = 0u;
+     bool has_any_render = false;
+     bool has_any_event_op = false;
++    bool has_any_iosurf_write = false;
+     auto can_gpu_indirect_compute = [](const RecordedCompute &c) -> bool {
+         return c.is_indirect && !c.has_icb_range &&
+                c.indirect_buf && c.indirect_buf->gpu_va() != 0u &&
+@@ -169,7 +170,15 @@ void NmMaliCommandBuffer::execute_on_queue_thread(
+                 if (t && t->has_gpu_rot_backing()) cur_seg_ops++;
+             }
+             for (const auto &t : op.compute.iosurface_writes) {
+-                if (t && t->is_scanout()) push_unique_alias(scanout_aliases, t->host_alias_va());
++                if (t) {
++                    has_any_iosurf_write = true;
++                    if (t->is_scanout()) push_unique_alias(scanout_aliases, t->host_alias_va());
++                }
++            }
++            if (!op.compute.shadow_writes.empty()) {
++                for (const auto &t : op.compute.shadow_writes) {
++                    if (t && t->is_iosurface()) { has_any_iosurf_write = true; break; }
++                }
+             }
+         } else if (op.kind == RecordedOp::Kind::RenderPass) {
+             if (!op.render_pass.shadow_reads.empty() || !op.render_pass.shadow_writes.empty() ||
+@@ -199,7 +208,15 @@ void NmMaliCommandBuffer::execute_on_queue_thread(
+                 }
+             }
+             for (const auto &t : op.render_pass.iosurface_writes) {
+-                if (t && t->is_scanout()) push_unique_alias(scanout_aliases, t->host_alias_va());
++                if (t) {
++                    has_any_iosurf_write = true;
++                    if (t->is_scanout()) push_unique_alias(scanout_aliases, t->host_alias_va());
++                }
++            }
++            if (!op.render_pass.shadow_writes.empty()) {
++                for (const auto &t : op.render_pass.shadow_writes) {
++                    if (t && t->is_iosurface()) { has_any_iosurf_write = true; break; }
++                }
+             }
+         }
+     }
+@@ -212,6 +229,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(
      auto q_locked = active_q;
  
      uint64_t tls_gpu_va = 0u;
@@ -1430,7 +1493,7 @@ index ddd1925..b51da30 100644
      std::shared_ptr<NmGpuScratchBo> tls_scratch_ref;
      struct TempBoGuard {
          INmMaliBackend &be;
-@@ -222,9 +223,11 @@ void NmMaliCommandBuffer::execute_on_queue_thread(
+@@ -222,9 +240,11 @@ void NmMaliCommandBuffer::execute_on_queue_thread(
          const uint64_t req_tls_bytes = align_up_u64(
              nm_mali_csf_calc_tls_bytes(&hw, max_tls_thread_bytes), 4096u);
          if (req_tls_bytes > 0u) {
@@ -1443,7 +1506,7 @@ index ddd1925..b51da30 100644
              }
              if (tls_gpu_va == 0u) {
                  std::string detail = be.last_alloc_error();
-@@ -318,6 +321,12 @@ void NmMaliCommandBuffer::execute_on_queue_thread(
+@@ -318,6 +338,12 @@ void NmMaliCommandBuffer::execute_on_queue_thread(
      NmGpuAllocation temp_spos_bo{};
      TempBoGuard temp_geom_guard{be, temp_geom_bo};
      TempBoGuard temp_spos_guard{be, temp_spos_bo};
@@ -1456,7 +1519,28 @@ index ddd1925..b51da30 100644
      if (has_any_render) {
          tiler_heap_desc_va = dev_->ensure_tiler_heap_desc_bo();
          const uint32_t geom_buf_sz = dev_->tiler_geom_buf_bytes();
-@@ -946,15 +955,22 @@ void NmMaliCommandBuffer::execute_on_queue_thread(
+@@ -839,7 +865,19 @@ void NmMaliCommandBuffer::execute_on_queue_thread(
+         fire_all_scheduled_handlers();
+     };
+ 
+-    if (!can_defer_scanout_begin) {
++    /* macOS Stage 2O flicker fix: On XringMaliCsf there is no kernel implicit cross-process
++     * IOSurface fence between client CSGs (Kettu/QQ/Electron/Wallpaper) and WindowServer's CSG.
++     * Deferring client scheduled_handlers until GPU completion + sync_written_aliases() guarantees
++     * IOSurface pixels are 100% rendered & cache-coherent in DRAM before WindowServer reads them! */
++    static const bool s_disable_client_iosurf_sync =
++        (std::getenv("NM_MALI_DISABLE_CLIENT_IOSURF_SYNC") != nullptr &&
++         std::getenv("NM_MALI_DISABLE_CLIENT_IOSURF_SYNC")[0] == '1');
++    const bool defer_client_iosurf_sched =
++        !s_disable_client_iosurf_sync &&
++        dev_ && !dev_->is_compositor_process() &&
++        scanout_aliases.empty() && has_any_iosurf_write && !has_any_event_op;
++
++    if (!can_defer_scanout_begin && !defer_client_iosurf_sched) {
+         ensure_scanout_begun_and_scheduled();
+     }
+ 
+@@ -946,15 +984,22 @@ void NmMaliCommandBuffer::execute_on_queue_thread(
          disp.wls_gpu_va = wls_bytes ? wls_gpu_va : 0u;
          disp.wls_size_bytes = wls_bytes;
          disp.tls_gpu_va = c.pso->cs->desc.tls_size_bytes ? tls_gpu_va : 0u;
@@ -1487,7 +1571,7 @@ index ddd1925..b51da30 100644
          disp.indirect_gpu_va = eff_indirect_gpu_va;
          return true;
      };
-@@ -1052,6 +1068,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(
+@@ -1052,6 +1097,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(
  
          if (r.pass.depth.texture && r.pass.depth.texture->has_depth_plane()) {
              rp.zs.enabled = true;
@@ -1495,7 +1579,7 @@ index ddd1925..b51da30 100644
              rp.zs.depth_memoryless = r.pass.depth.texture->is_memoryless();
              rp.zs.depth_gpu_va = r.pass.depth.texture->depth_gpu_va();
              rp.zs.depth_row_stride_bytes = r.pass.depth.texture->depth_row_stride_bytes();
-@@ -1395,6 +1412,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(
+@@ -1395,6 +1441,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(
          rp.draw_count = static_cast<uint32_t>(csf_draws.size());
          rp.allow_zero_draws = (rp.draw_count == 0u && pass_has_clear_or_resolve(r.pass));
          rp.tls_gpu_va = tls_gpu_va;
@@ -1503,7 +1587,27 @@ index ddd1925..b51da30 100644
  
          /* Round-7 + Wave 2.4 v2: Fast-skip C fb_load key query when no attachment loads existing pixels! */
          bool any_load_existing = rp.color0_load_existing ||
-@@ -2970,6 +2988,20 @@ void NmMaliCommandBuffer::execute_on_queue_thread(
+@@ -2575,7 +2622,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(
+                 if (try_async_scanout) {
+                     /* Strict v2.6a DAG: complete DPU front-buffer wait & register write BEFORE doorbell/sched! */
+                     ensure_scanout_fence_only();
+-                } else {
++                } else if (!defer_client_iosurf_sched) {
+                     ensure_scanout_begun_and_scheduled();
+                 }
+             }
+@@ -2796,7 +2843,9 @@ void NmMaliCommandBuffer::execute_on_queue_thread(
+                         }
+                         cb_backend_sub_us += (now_us_steady() - ts0);
+                         hw_batches_emitted_++;
+-                        fire_all_scheduled_handlers();
++                        if (!defer_client_iosurf_sched) {
++                            fire_all_scheduled_handlers();
++                        }
+                         {
+                             const uint64_t total_exec = now_us_steady() - cb_exec_t0;
+                             const uint64_t non_cpu_us = cb_backend_sub_us + cb_scanout_wait_us;
+@@ -2970,6 +3019,20 @@ void NmMaliCommandBuffer::execute_on_queue_thread(
                      const uint64_t ts0 = now_us_steady();
                      const uint32_t subq = q_locked ? q_locked->hw_subqueue : 0u;
                      sub_ok = be.submit_batch_flags_on(subq, arena, bout, submit_flags, run_err);
@@ -1524,7 +1628,7 @@ index ddd1925..b51da30 100644
                      if (sub_ok) {
                          if (want_chain_l2_hot && dev_) {
                              dev_->note_chain_l2_hot_submit();
-@@ -2982,8 +3014,67 @@ void NmMaliCommandBuffer::execute_on_queue_thread(
+@@ -2982,8 +3045,67 @@ void NmMaliCommandBuffer::execute_on_queue_thread(
                      cb_backend_sub_us += (now_us_steady() - ts0);
                  }
                  if (!sub_ok) {
@@ -1593,7 +1697,7 @@ index ddd1925..b51da30 100644
                      return;
                  }
                  /* Immediately release DPU scanout reader before non-scanout alias sync / telemetry! */
-@@ -3159,6 +3250,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(
+@@ -3159,6 +3281,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(
                  }
                  flush_arena_to_gpu();
                  if (!be.submit_compute(arena, cs_out, run_err)) {
@@ -1601,7 +1705,7 @@ index ddd1925..b51da30 100644
                      finish_cb_after_pre_drain(NmCommandBufferStatus::Error, run_err);
                      return;
                  }
-@@ -3307,6 +3399,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(
+@@ -3307,6 +3430,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(
                  }
                  flush_arena_to_gpu();
                  if (!be.submit_render(arena, rp_out, run_err)) {
@@ -1609,6 +1713,22 @@ index ddd1925..b51da30 100644
                      finish_cb_after_pre_drain(NmCommandBufferStatus::Error, run_err);
                      return;
                  }
+diff --git a/runtime/src/nm_mali_cmdbuf_batch.cpp b/runtime/src/nm_mali_cmdbuf_batch.cpp
+index ef8c5f8..6ce9e5f 100644
+--- a/runtime/src/nm_mali_cmdbuf_batch.cpp
++++ b/runtime/src/nm_mali_cmdbuf_batch.cpp
+@@ -194,6 +194,11 @@ void NmMaliCommandBuffer::fire_scheduled_handlers() {
+ }
+ 
+ void NmMaliCommandBuffer::finish_with_status(NmCommandBufferStatus final_status, const std::string &err_msg) {
++    /* For non-compositor client CBs, release CB-scoped IOSurface write UseCounts BEFORE firing
++     * deferred scheduled/completed handlers (GPU work + sync_written_aliases are already complete). */
++    if (dev_ && !dev_->is_compositor_process()) {
++        release_surface_uses(); /* Stage 2O: idempotent; second call below is a no-op */
++    }
+     /* Guarantee scheduled handlers ALWAYS run before completed handlers, even on Error! */
+     if (!scheduled_fired_atomic_.load(std::memory_order_acquire)) {
+         fire_scheduled_handlers();
 diff --git a/runtime/src/nm_mali_device.cpp b/runtime/src/nm_mali_device.cpp
 index 7051ffa..d2e5c6d 100644
 --- a/runtime/src/nm_mali_device.cpp

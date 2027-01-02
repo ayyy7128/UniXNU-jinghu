@@ -189,6 +189,8 @@ bool isHeavyGpuAppProcess() {
            strcmp(prog, "Installer Progress") == 0 ||
            strcmp(prog, "QQMusic") == 0 ||
            strcmp(prog, "Photos") == 0 ||
+           strcmp(prog, "Maps") == 0 ||
+           strcmp(prog, "Weather") == 0 ||
            strncmp(prog, "Wallpaper", 9) == 0 ||
            strstr(prog, "Settings") != nullptr ||
            strstr(prog, "SettingsExtension") != nullptr ||
@@ -6800,7 +6802,9 @@ static char sNmv2MemoryReleaseKey;
                                          32ULL << 20, 64u,
                                          192ULL << 20, 12u);
     } else if (isHeavyApp) {
-        backend->configure_memory_budget(2u * 1024u * 1024u, 4u, 32u,
+        const char *prog = getprogname();
+        const uint32_t initChunks = (prog && strcmp(prog, "Maps") == 0) ? 6u : 4u;
+        backend->configure_memory_budget(2u * 1024u * 1024u, initChunks, 32u,
                                          16ULL << 20, 32u,
                                          64ULL << 20, 4u);
     } else {
@@ -6827,6 +6831,7 @@ static char sNmv2MemoryReleaseKey;
     std::string cacheDir = resolveCacheDir(sharedCache);
     nmv2ConfigureCodeGenCache(cacheDir, resolveBackboarddSyscacheDir(), sharedCache);
     _dev = std::make_shared<NmMaliDevice>(_backend, std::move(cacheDir));
+    _dev->set_compositor_process(isCompositor);
     /* Boot 84: Immortalis-G925 MC16 has sparse shader_present=0x5770677 (16 physical cores across
      * core_id_range=27). macOS 27.3 Liquid Glass / wallpaper / blur shaders with thr=12448 request
      * 27 * 32 MiB = 864 MiB VA, which missed the prior 512 MiB cap on EVERY frame (stalling
@@ -7781,9 +7786,14 @@ __attribute__((constructor)) static void nmv2EarlyMacos27EnvInit(void) {
     /* Wave 2.5 V3.3 (T108): Helper to attach CB-scoped IOSurfaceIncrementUseCount hooks for backboardd.
      * Holding IOSurfaceIncrementUseCount on NMV2Texture lifetime permanently exhausts CAImageQueue /
      * BWPixelBufferPool / ScreenshotServicesService rings when QuartzCore caches MTLTextures across frames! */
-    auto makeBackboarddUseHooks = [&](IOSurfaceRef surf, uint32_t surfaceId, std::shared_ptr<void> guard)
+    auto makeBackboarddUseHooks = [&](IOSurfaceRef surf, uint32_t surfaceId, std::shared_ptr<void> guard,
+                                      bool clientWritable = false)
         -> std::shared_ptr<NmMaliTexture::SurfaceUseHooks> {
-        if (!isBackboarddProcess() || !surf) return nullptr;
+        static const bool sDisableClientUseHooks =
+            (getenv("NM_MALI_DISABLE_CLIENT_IOSURF_SYNC") != nullptr &&
+             getenv("NM_MALI_DISABLE_CLIENT_IOSURF_SYNC")[0] == '1');
+        const bool wantUseHooks = isBackboarddProcess() || (clientWritable && !sDisableClientUseHooks);
+        if (!wantUseHooks || !surf) return nullptr;
         auto hooks = std::make_shared<NmMaliTexture::SurfaceUseHooks>();
         hooks->dedup_key = surfaceId ? static_cast<uint64_t>(surfaceId) : reinterpret_cast<uint64_t>(surf);
         hooks->owner_guard = guard;
@@ -8018,7 +8028,8 @@ __attribute__((constructor)) static void nmv2EarlyMacos27EnvInit(void) {
         }
     }
 
-    if (auto hooks = makeBackboarddUseHooks(iosurface, sid, surfGuard)) {
+    const bool clientWritableSurf = td.render_target || td.shader_write;
+    if (auto hooks = makeBackboarddUseHooks(iosurface, sid, surfGuard, clientWritableSurf)) {
         t->set_surface_use_hooks(std::move(hooks));
     }
     NMV2Texture *obj = [[NMV2Texture alloc] init];

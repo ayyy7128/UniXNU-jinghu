@@ -1229,6 +1229,8 @@ class XringMaliCsf : public IOService {
 
     /* LRU AS & CSG virtualization helpers (caller holds lock_) */
     void evictCsgSlotLocked(uint32_t csgSlot, bool waitDrain);
+    void promoteBusySlotsBeforeEvictLocked();
+    bool hasAvailableOrIdleSlotForLocked(uint64_t clientId, MaliClientGroup *grp) const;
     IOReturn ensureClientAsLocked(uint64_t clientId, uint64_t pgdPa, uint32_t *asNrOut);
     IOReturn ensureGroupResidentLocked(uint64_t clientId, uint64_t pgdPa, MaliClientGroup *grp, bool allowRecover = true);
     void checkGroupFaultsLocked(MaliClientGroup *grp);
@@ -3046,9 +3048,57 @@ void XringMaliCsf::evictCsgSlotLocked(uint32_t csgSlot, bool waitDrain)
     cb = CsgBinding{};
 }
 
+void XringMaliCsf::promoteBusySlotsBeforeEvictLocked()
+{
+    for (uint32_t s = 0; s < kHwUserCsgSlots; ++s) {
+        MaliClientGroup *g = csgBind_[s].group;
+        if (!g || !g->active || !g->resident) continue;
+        const bool broken = (g->groupState & (XRING_MALI_GROUP_STATE_FATAL_FAULT | XRING_MALI_GROUP_STATE_TIMEDOUT)) != 0u;
+        if (broken || g->isIdle()) continue;
+        uint32_t tmp = 0u;
+        int res = 0;
+        (void)xring_mali_lru_acquire(&csgLru_, g->groupId, &tmp, &res, nullptr);
+        if (csgBind_[s].clientId != 0ULL) {
+            (void)xring_mali_lru_acquire(&asLru_, csgBind_[s].clientId, &tmp, &res, nullptr);
+        }
+    }
+}
+
+bool XringMaliCsf::hasAvailableOrIdleSlotForLocked(uint64_t clientId, MaliClientGroup *grp) const
+{
+    if (!hwLive_ || !hwReady_ || !grp) return true;
+    /* Check if clientId already owns a resident AS, or if any AS slot is free / all its CSGs are idle. */
+    bool asOk = false;
+    for (uint32_t a = 1u; a <= kHwUserAsSlots; ++a) {
+        if (asBind_[a].clientId == clientId || asBind_[a].clientId == 0ULL) {
+            asOk = true;
+            break;
+        }
+        bool anyBusy = false;
+        for (uint32_t s = 0; s < kHwUserCsgSlots; ++s) {
+            MaliClientGroup *g = csgBind_[s].group;
+            if (g && g->active && g->resident && csgBind_[s].asNr == a) {
+                const bool broken = (g->groupState & (XRING_MALI_GROUP_STATE_FATAL_FAULT | XRING_MALI_GROUP_STATE_TIMEDOUT)) != 0u;
+                if (!broken && !g->isIdle()) { anyBusy = true; break; }
+            }
+        }
+        if (!anyBusy) { asOk = true; break; }
+    }
+    if (!asOk) return false;
+    if (grp->resident && grp->hwCsgSlot < kHwUserCsgSlots) return true;
+    for (uint32_t s = 0; s < kHwUserCsgSlots; ++s) {
+        MaliClientGroup *g = csgBind_[s].group;
+        if (!g || !g->active || !g->resident) return true;
+        const bool broken = (g->groupState & (XRING_MALI_GROUP_STATE_FATAL_FAULT | XRING_MALI_GROUP_STATE_TIMEDOUT)) != 0u;
+        if (broken || g->isIdle()) return true;
+    }
+    return false;
+}
+
 IOReturn XringMaliCsf::ensureClientAsLocked(uint64_t clientId, uint64_t pgdPa, uint32_t *asNrOut)
 {
     if (!asNrOut || clientId == 0ULL) return kIOReturnBadArgument;
+    promoteBusySlotsBeforeEvictLocked();
     uint32_t hwAs = 0u;
     int resident = 0;
     uint64_t evictedClient = 0ULL;
@@ -3100,6 +3150,7 @@ IOReturn XringMaliCsf::ensureGroupResidentLocked(uint64_t clientId, uint64_t pgd
         return kIOReturnSuccess;
     }
 
+    promoteBusySlotsBeforeEvictLocked();
     uint32_t csgSlot = 0u;
     int resident = 0;
     uint64_t evictedGrp = 0ULL;
@@ -3184,7 +3235,16 @@ IOReturn XringMaliCsf::ensureGroupResidentLocked(uint64_t clientId, uint64_t pgd
     csgIn[MALI_CSG_IN_ALLOW_FRAGMENT_LO / 4u]    = static_cast<uint32_t>(fMask & 0xFFFFFFFFULL);
     csgIn[MALI_CSG_IN_ALLOW_FRAGMENT_HI / 4u]    = static_cast<uint32_t>(fMask >> 32);
     csgIn[MALI_CSG_IN_ALLOW_OTHER / 4u]          = static_cast<uint32_t>(tMask & 0xFFFFFFFFULL);
-    csgIn[MALI_CSG_IN_EP_REQ_LO / 4u]            = xring_mali_csg_ep_req_lo(grp->maxCompute, grp->maxFragment, grp->maxTiler, static_cast<uint8_t>(grp->priority));
+    /* Stage 2P-r2: ARM Mali CSF firmware requires STRICTLY UNIQUE CSG_EP_REQ_PRIORITY across all
+     * resident CSG slots (cf. avalon_r49p1 mali_kbase_csf_scheduler.c:get_slot_priority); equal
+     * priorities across multiple resident CSGs cause hardware Coffman deadlocks on contested
+     * endpoints (TILER vs IDVS vs FRAGMENT -> blk=0x5 GROUP_TIMEOUT).
+     * Map compositor groups to [9..15] (15 - csgSlot) and normal apps to [2..8] (8 - csgSlot),
+     * with legacy slot 7 at priority 1: strictly distinct across all 8 HW CSG slots, compositor wins! */
+    const uint8_t hwPrio = (grp->priority >= 15u)
+        ? static_cast<uint8_t>(15u - (csgSlot & 7u))
+        : static_cast<uint8_t>(8u - (csgSlot & 7u));
+    csgIn[MALI_CSG_IN_EP_REQ_LO / 4u]            = xring_mali_csg_ep_req_lo(grp->maxCompute, grp->maxFragment, grp->maxTiler, hwPrio);
     csgIn[MALI_CSG_IN_EP_REQ_HI / 4u]            = 0u;
     csgIn[MALI_CSG_IN_CONFIG / 4u]               = asNr;
     csgIn[MALI_CSG_IN_SUSPEND_BUF_LO / 4u]       = static_cast<uint32_t>(suspVa & 0xFFFFFFFFULL);
@@ -3593,6 +3653,20 @@ IOReturn XringMaliCsf::submitGroup(uint64_t clientId, uint64_t pgdPa, MaliClient
         if (hardFault) grp->recoverCount++;
         printf("[XRING_MALI] GROUP_RECOVERED grp=%llu hard=%u count=%u\n",
                static_cast<unsigned long long>(grp->groupId), hardFault ? 1u : 0u, grp->recoverCount);
+    }
+
+    /* Stage 2P: If all 7 CSG/AS slots are simultaneously busy (e.g. login storm + Maps TILER_OOM),
+     * wait briefly with provider_->lock_ RELEASED so maliOomWorkerThread can service TILER_OOM
+     * without deadlocking and busy frames finish cleanly instead of getting forcibly evicted. */
+    for (uint32_t waitTry = 0; waitTry < 125u && !hasAvailableOrIdleSlotForLocked(clientId, grp); ++waitTry) {
+        IOLockUnlock(lock_);
+        IOSleep(2u);
+        IOLockLock(lock_);
+        if (shuttingDown_ || !grp->active) {
+            IOLockUnlock(lock_);
+            if (streamDesc) streamDesc->release();
+            return kIOReturnNotReady;
+        }
     }
 
     IOReturn rc = ensureGroupResidentLocked(clientId, pgdPa, grp);
@@ -4284,9 +4358,11 @@ IOReturn XringMaliCsf::waitGroup(MaliClientGroup *grp, uint32_t subqIdx, uint64_
                 for (uint32_t s = 0u; s < kHwUserCsgSlots; ++s) {
                     MaliClientGroup *og = csgBind_[s].group;
                     if (!og || !og->active) continue;
+                    volatile uint32_t *ocsgIn  = reinterpret_cast<volatile uint32_t *>(sharedCpu_ + og->csgInfo.input_offset);
                     volatile uint32_t *ocsgOut = reinterpret_cast<volatile uint32_t *>(sharedCpu_ + og->csgInfo.output_offset);
-                    printf("[XRING_MALI] CSG_RES_AUDIT s=%u grp=%llu as=%u idle=%u csgAck=0x%x st=0x%x\n",
+                    printf("[XRING_MALI] CSG_RES_AUDIT s=%u grp=%llu as=%u prio=%u idle=%u csgAck=0x%x st=0x%x\n",
                            s, static_cast<unsigned long long>(og->groupId), og->hwAsNr,
+                           (ocsgIn[MALI_CSG_IN_EP_REQ_LO / 4u] >> 28) & 0xFu,
                            og->isIdle() ? 1u : 0u, ocsgOut[MALI_CSG_OUT_ACK / 4u], og->groupState);
                 }
             }
@@ -4375,7 +4451,7 @@ IOReturn XringMaliCsf::createHwQueue(uint64_t clientId, uint64_t pgdPa, uint32_t
         csgIn[MALI_CSG_IN_ALLOW_FRAGMENT_LO / 4u]    = static_cast<uint32_t>(devInfo_.shader_present & 0xFFFFFFFFULL);
         csgIn[MALI_CSG_IN_ALLOW_FRAGMENT_HI / 4u]    = static_cast<uint32_t>(devInfo_.shader_present >> 32);
         csgIn[MALI_CSG_IN_ALLOW_OTHER / 4u]          = static_cast<uint32_t>(devInfo_.tiler_present & 0xFFFFFFFFULL);
-        csgIn[MALI_CSG_IN_EP_REQ_LO / 4u]            = xring_mali_csg_ep_req_lo(16u, 16u, 1u, static_cast<uint8_t>(priority));
+        csgIn[MALI_CSG_IN_EP_REQ_LO / 4u]            = xring_mali_csg_ep_req_lo(16u, 16u, 1u, 1u);
         csgIn[MALI_CSG_IN_EP_REQ_HI / 4u]            = 0u;
         csgIn[MALI_CSG_IN_CONFIG / 4u]               = asNr;
         csgIn[MALI_CSG_IN_SUSPEND_BUF_LO / 4u]       = static_cast<uint32_t>((slotBaseVa + kAs0SuspendOffsetVa) & 0xFFFFFFFFULL);
