@@ -280,7 +280,9 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
 
     # 2b. Compile late JinghuMaliAccelerator (AGXAccelerator : public IOAccelerator for macOS 27.3 26C5035r)
     accel_abi = json.loads((args.unixnu / "scripts/data/ioaccelerator-base-abi-26C5035r.json").read_text())
-    accel_slide = int(accel_abi["collection_slide"], 16)
+    # Match the fileset layout used by the display bindings and prelinker.
+    large_map = any(arg in ("ARM_LARGE_MEMORY=1", "-DARM_LARGE_MEMORY=1") for arg in cpp_rec["arguments"])
+    accel_slide = 0 if large_map else int(accel_abi["collection_slide"], 16)
     accel_raw = out / "JinghuMaliAccelerator.o"
     accel_late = out / "JinghuMaliAccelerator.late.o"
     run(make_compile_cmd(cpp_rec, args.device / "drivers/XringMaliCsf/JinghuMaliAccelerator.cpp", accel_raw, common_cpp_flags), cwd=cpp_rec["directory"])
@@ -311,9 +313,10 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
         ".long _xring_mali_fw_blob_end - _xring_mali_fw_blob\n"
     )
     sdk_path = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip()
+    triple = f"arm64e-apple-ios{os.environ.get('UNIXNU_IOS_VERSION', '26.0')}"
     for stem in ("mali-accel-addresses", "mali-accel-bindings", "MaliCsfFwBlob"):
         o = out / f"{stem}.o"
-        run(["xcrun", "clang", "-target", "arm64e-apple-ios26.0", "-isysroot", sdk_path, "-c", str(out / f"{stem}.S"), "-o", str(o)])
+        run(["xcrun", "clang", "-target", triple, "-isysroot", sdk_path, "-c", str(out / f"{stem}.S"), "-o", str(o)])
         all_objs.append(o)
     all_objs.append(accel_late)
     print(f"Compiled JinghuMaliAccelerator.late.o + IOAccelerator 26C5035r bindings + MaliCsfFwBlob.o ({mali_fw.stat().st_size} B)")

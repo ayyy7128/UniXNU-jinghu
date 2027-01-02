@@ -9,3 +9,14 @@
 06-jinghu-lockdown-mode-public-sysctl.patch
 07-jinghu-darwin26-bringup.patch
 08-jinghu-arm64e-signed-block-descriptors.patch
+09-jinghu-hvg-sysctl-vmm-hide.patch
+12-jinghu-platform-sleep.patch
+13-jinghu-desktop-vm.patch
+14-jinghu-large-kernel-map.patch
+15-jinghu-early-memory-accounting.patch
+16-jinghu-dualbank-cache.patch
+soc:patches/xnu/07-xring-o1-sched-x925.patch
+17-jinghu-three-clusters.patch
+18-jinghu-builtin-boot-args.patch
+13-jinghu-tri-woma-bank2-16g.patch
+19-jinghu-tri-woma-large-map.patch

@@ -1,0 +1,411 @@
+Subject: [PATCH] jinghu: use desktop VM and fit the compressor to kernel VA
+
+Use desktop swap and size the compressor from managed RAM. Extend the
+4-8 GiB tier through 16 GiB on Jinghu, subject to the actual VA budget.
+Explicit compressor limits still take precedence.
+
+For macOS 27.3 (26C5035r), XNU 12377.121.6, 16 KiB pages.
+Adapted from snwct's "vm: the compressor and swap of a Mac with 16 KiB pages"
+in yzddmr6/onepluspad-2pro-macos, revision 58fbb28c3de8e10b79753f79461ecf30169f9f17,
+kernel/patches/xnu-12377.121.6/local/vm-the-compressor-and-swap-of-a-Mac-with-16-KiB-pages.patch.
+The included vm_compressor_kva_policy.h is under APSL-2.0.
+
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+index ac45371..34a1b00 100644
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -4461,10 +4461,10 @@ SYSCTL_UINT(_vm_compressor, OID_AUTO, pages_compressed_incore_late_swapout, CTLF
+     &c_segment_pages_compressed_incore_late_swapout, 0, "The amount of uncompressed data stored in the in-core compressor and queued for late-swapout (in pages)");
+ SYSCTL_UINT(_vm_compressor, OID_AUTO, pages_compressed_limit, CTLFLAG_RD | CTLFLAG_LOCKED,
+     &c_segment_pages_compressed_limit, 0, "The limit on the amount of uncompressed data the compressor will store (in pages)");
+-#if XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY)
++#if CONFIG_JETSAM && XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY)
+ SYSCTL_UINT(_vm_compressor, OID_AUTO, swap_high_pct, CTLFLAG_RD | CTLFLAG_LOCKED,
+     &vm_swap_high_pct, 0, "Proactive in-core compressor swapout watermark percentage");
+-#endif /* XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY) */
++#endif /* CONFIG_JETSAM && XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY) */
+ 
+ SYSCTL_UINT(_vm_compressor, OID_AUTO, pages_swapped, CTLFLAG_RD | CTLFLAG_LOCKED,
+     &vm_page_swapped_count, 0, "The amount of uncompressed data stored in the swapfile (in pages)");
+diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
+index b434bb5..84c1295 100644
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -87,7 +87,7 @@
+ #  VM_EXTRA =       [ ]
+ #  VM_EXTRA_DEV =   [ ]
+ #endif /* MASTER_CONFIG_ENABLE_KERNEL_TAG && MASTER_CONFIG_ENABLE_SPTM */
+-#  VM_BASE =        [ vps_dynamic_prio vm_pressure_events jetsam freeze memorystatus config_code_decryption phantom_cache config_secluded_memory config_cs_validation_bitmap config_deferred_reclaim config_map_ranges VM_EXTRA ]
++#  VM_BASE =        [ vm_pressure_events memorystatus config_code_decryption encrypted_swap config_deferred_reclaim VM_EXTRA ]
+ #  VM_RELEASE =     [ VM_BASE ]
+ #  VM_DEV =         [ VM_BASE dynamic_codesigning VM_EXTRA_DEV ]
+ #  VM_DEBUG =       [ VM_BASE dynamic_codesigning ubsan_minimal VM_EXTRA_DEV ]
+diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -75,6 +75,7 @@
+ #endif /* HAS_MTE */
+ 
+ #include <IOKit/IOHibernatePrivate.h>
++#include "vm_compressor_kva_policy.h"
+ 
+ /*
+  * The segment buffer size is a tradeoff.
+@@ -795,6 +796,8 @@
+ 
+ TUNABLE_DT(uint64_t, swap_vol_min_capacity, "/defaults", "kern.swap_min_capacity", "kern.swap_min_capacity", 0, TUNABLE_DT_NONE);
+ 
++static void vm_compressor_update_limits(void);
++
+ static void
+ vm_compressor_set_size(void)
+ {
+@@ -807,7 +810,6 @@
+ 	 * determining the swap volume size. We must not return a larger value the second
+ 	 * time around.
+ 	 */
+-	vm_size_t       c_segments_arr_size = 0;
+ 	struct c_slot_mapping tmp_slot_ptr;
+ 
+ 	/* The segment size can be overwritten by a boot-arg */
+@@ -831,14 +833,21 @@
+ 	compressor_pool_max_size = C_SEG_MAX_LIMIT;
+ 	compressor_pool_max_size *= c_seg_bufsize;
+ 
+-	/* The macOS pool (a multiple of memory, for swap) is sized for the large kernel address layout; the small
+-	 * layout keeps the embedded sizing. */
+-#if XNU_TARGET_OS_OSX && (!defined(__arm64__) || defined(ARM_LARGE_MEMORY))
++	/* The desktop pool is bounded by the remaining kernel VA before submap allocation. */
++#if XNU_TARGET_OS_OSX && (!CONFIG_JETSAM || !defined(__arm64__) || defined(ARM_LARGE_MEMORY))
++
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && defined(ARM_LARGE_MEMORY) && !CONFIG_JETSAM && !CONFIG_FREEZE
++	/* Extend the desktop 4-8 GiB tier to both Jinghu RAM variants.
++	 * Use actual adopted memory for the pool size, including any recovered pages. */
++	const uint64_t small_pool_threshold = 16ULL << 30;
++#else
++	const uint64_t small_pool_threshold = 8ULL << 30;
++#endif
+ 
+ 	if (vm_compression_limit == 0) {
+ 		if (max_mem <= (4ULL * 1024ULL * 1024ULL * 1024ULL)) {
+ 			compressor_pool_size = 16ULL * max_mem;
+-		} else if (max_mem <= (8ULL * 1024ULL * 1024ULL * 1024ULL)) {
++		} else if (max_mem <= small_pool_threshold) {
+ 			compressor_pool_size = 8ULL * max_mem;
+ 		} else if (max_mem <= (32ULL * 1024ULL * 1024ULL * 1024ULL)) {
+ 			compressor_pool_size = 4ULL * max_mem;
+@@ -852,7 +861,7 @@
+ 	if (compressor_pool_size > VM_COMPRESSOR_MAX_POOL_SIZE) {
+ 		compressor_pool_size = VM_COMPRESSOR_MAX_POOL_SIZE;
+ 	}
+-	if (max_mem <= (8ULL * 1024ULL * 1024ULL * 1024ULL)) {
++	if (max_mem <= small_pool_threshold) {
+ 		compressor_pool_multiplier = 1;
+ 	} else if (max_mem <= (32ULL * 1024ULL * 1024ULL * 1024ULL)) {
+ 		compressor_pool_multiplier = 2;
+@@ -914,6 +923,18 @@
+ 		c_segments_limit = tmp_slot_ptr.s_cseg - 1; /*limited by segment idx bits in c_slot_mapping*/
+ 		compressor_pool_size = (c_segments_limit * (vm_size_t)(c_seg_allocsize));
+ 	}
++
++	vm_compressor_update_limits();
++}
++
++/* Keep the page, segment and submap limits in sync when KMEM resizes the claim. */
++static void
++vm_compressor_update_limits(void)
++{
++	vm_size_t c_segments_arr_size;
++#if CONFIG_FREEZE
++	struct c_slot_mapping tmp_slot_ptr;
++#endif
+ 
+ 	c_segments_nearing_limit = (uint32_t)(((uint64_t)c_segments_limit * 98ULL) / 100ULL);
+ 
+@@ -968,6 +989,30 @@
+ }
+ STARTUP(KMEM, STARTUP_RANK_FIRST, vm_compressor_set_size);
+ 
++#if XNU_TARGET_OS_OSX && !CONFIG_JETSAM && !CONFIG_FREEZE
++__startup_func
++vm_map_size_t
++vm_compressor_fit_kva(vm_map_size_t available)
++{
++	uint64_t overhead = c_seg_bufsize;
++#if RECORD_THE_COMPRESSED_DATA
++	overhead += c_compressed_record_sbuf_size;
++#endif
++	uint32_t limit = vm_compressor_kva_cap_segments(available, c_segments_limit,
++	    c_seg_allocsize, sizeof(union c_segu), overhead, VM_MAP_PAGE_SIZE(kernel_map));
++	if (limit == 0) {
++		panic("insufficient kernel VA for compressor: %llu", (uint64_t)available);
++	}
++	if (limit < c_segments_limit) {
++		c_segments_limit = limit;
++		compressor_pool_size = (uint64_t)limit * c_seg_allocsize;
++		vm_compressor_update_limits();
++	}
++	assert(compressor_size <= available / 2);
++	return compressor_size;
++}
++#endif
++
+ KMEM_RANGE_REGISTER_DYNAMIC(compressor, &compressor_range, ^() {
+ 	return compressor_size;
+ });
+@@ -1014,7 +1059,7 @@
+ 	vm_swapin_iotier_boost_enabled = vm_swapin_iotier_boost_enabled != 0;
+ 	printf("vm: Demand swap-in transient I/O priority %s\n",
+ 	    vm_swapin_iotier_boost_enabled ? "enabled" : "disabled");
+-#if XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY)
++#if CONFIG_JETSAM && XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY)
+ 	if (max_mem > (8ULL * 1024ULL * 1024ULL * 1024ULL)) {
+ 		vm_swap_high_pct = 75;
+ 	}
+@@ -1029,7 +1074,7 @@
+ 	}
+ 	printf("vm: macOS proactive swap watermark %u%% (urgent %u%%)\n",
+ 	    vm_swap_high_pct, vm_swap_high_pct >= 85 ? 92 : 85);
+-#endif /* XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY) */
++#endif /* CONFIG_JETSAM && XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY) */
+ #if RECORD_THE_COMPRESSED_DATA
+ 	vm_size_t       c_compressed_record_sbuf_size = 0;
+ #endif /* RECORD_THE_COMPRESSED_DATA */
+@@ -2851,7 +2896,7 @@
+ 	return is_ripe;
+ }
+ 
+-#if XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY)
++#if CONFIG_JETSAM && XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY)
+ uint32_t vm_swap_high_pct = 60;
+ 
+ static bool
+@@ -2896,7 +2941,7 @@
+ 	uint32_t urgent_pct = vm_swap_high_pct >= 85 ? 92 : 85;
+ 	return vm_compressor_incore_pool_at_pct(urgent_pct);
+ }
+-#endif /* XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY) */
++#endif /* CONFIG_JETSAM && XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY) */
+ 
+ bool
+ vm_compressor_swapout_conditions_met(void)
+@@ -2906,7 +2951,7 @@
+ 		should_swap = true;
+ 		vmcs_stats.compressor_swap_threshold_exceeded++;
+ 	}
+-#if XNU_TARGET_OS_OSX
++#if CONFIG_JETSAM && XNU_TARGET_OS_OSX
+ 	if (vm_compressor_low_on_space()
+ #if defined(__arm64__) && !defined(ARM_LARGE_MEMORY)
+ 	    || vm_compressor_incore_pool_high()
+@@ -2915,7 +2960,7 @@
+ 		should_swap = true;
+ 		vmcs_stats.compressor_swap_threshold_exceeded++;
+ 	}
+-#endif /* XNU_TARGET_OS_OSX */
++#endif /* CONFIG_JETSAM && XNU_TARGET_OS_OSX */
+ 	if (VM_PAGE_Q_THROTTLED(&vm_pageout_queue_external) && vm_page_anonymous_count < (vm_page_inactive_count / 20)) {
+ 		should_swap = true;
+ 		vmcs_stats.external_q_throttled++;
+diff --git a/osfmk/vm/vm_compressor_backing_store.c b/osfmk/vm/vm_compressor_backing_store.c
+index d0c03ce..d6d41b6 100644
+--- a/osfmk/vm/vm_compressor_backing_store.c
++++ b/osfmk/vm/vm_compressor_backing_store.c
+@@ -172,7 +172,7 @@ boolean_t vm_swap_force_defrag = FALSE, vm_swap_force_reclaim = FALSE;
+ 
+ #else /* !XNU_TARGET_OS_OSX */
+ 
+-#if defined(__arm64__) && !defined(ARM_LARGE_MEMORY)
++#if CONFIG_JETSAM && defined(__arm64__) && !defined(ARM_LARGE_MEMORY)
+ /*
+  * A macOS userspace on the small kernel address layout (every Apple macOS arm64 kernel is
+  * ARM_LARGE_MEMORY): the swap budget and the compressor submap must fit this layout's kernel VA,
+@@ -1053,14 +1053,14 @@ vm_swapout_thread_throttle_adjust(void)
+ 	bool need_rethrottle = SWAPPER_NEEDS_TO_RETHROTTLE();
+ 	bool need_catchup = SWAPPER_NEEDS_TO_CATCHUP();
+ 	bool has_caughtup = SWAPPER_HAS_CAUGHTUP();
+-#if XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY)
++#if CONFIG_JETSAM && XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY)
+ 	bool pool_high = vm_compressor_incore_pool_high();
+ 	bool pool_urgent = vm_compressor_incore_pool_urgent() || vm_compressor_low_on_space();
+ 	need_unthrottle = need_unthrottle || pool_high;
+ 	need_rethrottle = need_rethrottle && !pool_high;
+ 	need_catchup = need_catchup || pool_urgent;
+ 	has_caughtup = has_caughtup && !pool_urgent;
+-#endif /* XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY) */
++#endif /* CONFIG_JETSAM && XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY) */
+ 
+ 	switch (vm_swapout_state) {
+ 	case VM_SWAPOUT_START:
+@@ -2482,7 +2482,7 @@ vm_swap_get_max_configured_space(void)
+ bool
+ vm_swap_low_on_space(void)
+ {
+-#if XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY)
++#if CONFIG_JETSAM && XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY)
+ 	if (vm_num_swap_files == 0) {
+ 		/*
+ 		 * On macOS with a capped in-core compressor pool, SWAPPER_NEEDS_TO_UNTHROTTLE()
+@@ -2491,13 +2491,13 @@ vm_swap_low_on_space(void)
+ 		 */
+ 		return vm_swapfile_last_failed_to_create_ts > vm_swapfile_last_successful_create_ts;
+ 	}
+-#else /* XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY) */
++#else /* CONFIG_JETSAM && XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY) */
+ 	if (vm_num_swap_files == 0 &&
+ 	    (!vm_swapfile_can_be_created || !SWAPPER_NEEDS_TO_UNTHROTTLE())) {
+ 		/* We haven't started creating swap files yet */
+ 		return false;
+ 	}
+-#endif /* XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY) */
++#endif /* CONFIG_JETSAM && XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY) */
+ 
+ 	if (vm_swapfile_total_segs_alloced - vm_swapfile_total_segs_used <
+ 	    (unsigned int)vm_swapfile_hiwater_segs / 8) {
+diff --git a/osfmk/vm/vm_compressor_kva_policy.h b/osfmk/vm/vm_compressor_kva_policy.h
+new file mode 100644
+index 0000000..7db98c9
+--- /dev/null
++++ b/osfmk/vm/vm_compressor_kva_policy.h
+@@ -0,0 +1,78 @@
++/* SPDX-License-Identifier: APSL-2.0 */
++/*
++ * Runtime kernel-VA budget policy for compressor_map sizing
++ * (osfmk/vm/vm_compressor.c, vm_compressor_fit_kva), written in plain inline C
++ * so host unit tests compile the exact same logic.
++ */
++#ifndef _VM_VM_COMPRESSOR_KVA_POLICY_H_
++#define _VM_VM_COMPRESSOR_KVA_POLICY_H_
++
++#include <stdbool.h>
++#include <stdint.h>
++
++static inline uint64_t
++vm_compressor_kva_round_page(uint64_t val, uint64_t map_page_size)
++{
++	uint64_t mask = map_page_size - 1ULL;
++	if (val > UINT64_MAX - mask) {
++		return UINT64_MAX;
++	}
++	return (val + mask) & ~mask;
++}
++
++static inline uint64_t
++vm_compressor_kva_total_size(uint32_t segments, uint32_t seg_allocsize,
++    uint32_t entry_size, uint64_t fixed_overhead, uint64_t map_page_size)
++{
++	uint64_t arr;
++	uint64_t bufs;
++	uint64_t sum;
++
++	if (map_page_size == 0 || (map_page_size & (map_page_size - 1ULL)) != 0) {
++		return UINT64_MAX;
++	}
++	arr = vm_compressor_kva_round_page((uint64_t)entry_size * (uint64_t)segments, map_page_size);
++	bufs = vm_compressor_kva_round_page((uint64_t)seg_allocsize * (uint64_t)segments, map_page_size);
++	if (arr > UINT64_MAX - bufs) {
++		return UINT64_MAX;
++	}
++	sum = arr + bufs;
++	if (sum > UINT64_MAX - fixed_overhead) {
++		return UINT64_MAX;
++	}
++	return sum + fixed_overhead;
++}
++
++/* Half of the VA left after the other claims, the same split kmem_add_extra_claims() gives kmem_ptr and kmem_data. */
++static inline uint32_t
++vm_compressor_kva_cap_segments(uint64_t avail_va, uint32_t current_segments,
++    uint32_t seg_allocsize, uint32_t entry_size, uint64_t fixed_overhead,
++    uint64_t map_page_size)
++{
++	uint64_t budget = avail_va / 2ULL;
++	uint64_t per_seg;
++	uint64_t est;
++	uint32_t capped;
++
++	if (current_segments == 0 || seg_allocsize == 0 ||
++	    map_page_size == 0 || (map_page_size & (map_page_size - 1ULL)) != 0) {
++		return 0;
++	}
++	if (vm_compressor_kva_total_size(current_segments, seg_allocsize,
++	    entry_size, fixed_overhead, map_page_size) <= budget) {
++		return current_segments;
++	}
++	if (budget <= fixed_overhead) {
++		return 0;
++	}
++	per_seg = (uint64_t)seg_allocsize + (uint64_t)entry_size;
++	est = (budget - fixed_overhead) / per_seg;
++	capped = (est > (uint64_t)current_segments) ? current_segments : (uint32_t)est;
++	while (capped > 0 && vm_compressor_kva_total_size(capped, seg_allocsize,
++	    entry_size, fixed_overhead, map_page_size) > budget) {
++		capped--;
++	}
++	return capped;
++}
++
++#endif /* _VM_VM_COMPRESSOR_KVA_POLICY_H_ */
+diff --git a/osfmk/vm/vm_compressor_xnu.h b/osfmk/vm/vm_compressor_xnu.h
+index 2f19658..6f6feda 100644
+--- a/osfmk/vm/vm_compressor_xnu.h
++++ b/osfmk/vm/vm_compressor_xnu.h
+@@ -586,11 +586,14 @@ extern bool vm_compressor_swapout_conditions_met(void);
+ extern bool vm_compressor_low_on_space(void);
+ extern bool vm_compressor_compressed_pages_nearing_limit(void);
+ extern bool vm_compressor_out_of_space(void);
+-#if XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY)
++#if XNU_TARGET_OS_OSX && !CONFIG_JETSAM && !CONFIG_FREEZE
++extern vm_map_size_t vm_compressor_fit_kva(vm_map_size_t available);
++#endif
++#if CONFIG_JETSAM && XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY)
+ extern uint32_t vm_swap_high_pct;
+ extern bool vm_compressor_incore_pool_high(void);
+ extern bool vm_compressor_incore_pool_urgent(void);
+-#endif /* XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY) */
++#endif /* CONFIG_JETSAM && XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY) */
+ 
+ #if HAS_MTE
+ // number of tagged pages ever sent to the compressor
+diff --git a/osfmk/vm/vm_kern.c b/osfmk/vm/vm_kern.c
+index 95a033f..68f05ff 100644
+--- a/osfmk/vm/vm_kern.c
++++ b/osfmk/vm/vm_kern.c
+@@ -3054,15 +3054,30 @@ kmem_add_extra_claims(struct mach_vm_range km_range)
+ 		.kc_flags = KC_NO_ENTRY,
+ 	};
+ 
+-	/*
+-	 * Determine size of data and pointer kmem_ranges
+-	 */
++	/* Account for fixed claims, including kmem_io, before sizing the compressor. */
++#if XNU_TARGET_OS_OSX && !CONFIG_JETSAM && !CONFIG_FREEZE
++	struct kmem_range_startup_spec *compressor = NULL;
++#endif
+ 	for (uint32_t i = 0; i < kmem_claim_count; i++) {
+-		struct kmem_range_startup_spec sp_i = kmem_claims[i];
+-
+-		total_claims += kmem_claim_to_allocation_size(
+-			sp_i.kc_size, /* known_last */ false);
++		struct kmem_range_startup_spec *claim = &kmem_claims[i];
++#if XNU_TARGET_OS_OSX && !CONFIG_JETSAM && !CONFIG_FREEZE
++		if (strcmp(claim->kc_name, "compressor") == 0) {
++			compressor = claim;
++			continue;
++		}
++#endif
++		vm_map_size_t size = kmem_claim_to_allocation_size(claim->kc_size, false);
++		if (size > free_size - total_claims) {
++			panic("insufficient kernel VA for %s", claim->kc_name);
++		}
++		total_claims += size;
+ 	}
++#if XNU_TARGET_OS_OSX && !CONFIG_JETSAM && !CONFIG_FREEZE
++	if (compressor != NULL) {
++		compressor->kc_size = vm_compressor_fit_kva(free_size - total_claims);
++		total_claims += kmem_claim_to_allocation_size(compressor->kc_size, false);
++	}
++#endif
+ 	assert((total_claims & PAGE_MASK) == 0);
+ 
+ 

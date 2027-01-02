@@ -99,7 +99,6 @@ def main():
     ABI_PATH = SHENG / f"scripts/legacy-display-{BUILD}.json"
     abi = json.loads(ABI_PATH.read_text())
     BASE = abi.get("base_slots", 168)
-    slide = int(abi["collection_slide"], 16)
     slots = [(int(t, 16), int(d, 16)) for t, d in abi["slots"]]
     D, R, N = abi["display"], abi["request"], abi.get("notify", {})
 
@@ -109,7 +108,8 @@ def main():
     pure = {i for i, (t, _) in enumerate(slots) if t == PURE_TARGET}
     renames = []
     for base, (name, suffix) in abi["names"].items():
-        mangled = f"_ZN25IOMobileFramebufferLegacy{len(name)}{name}{suffix}"
+        cv = "K" if PROTOTYPES.get(base, "").endswith(" const") else ""
+        mangled = f"_ZN{cv}25IOMobileFramebufferLegacy{len(name)}{name}{suffix}"
         slot = abi["methods"].get(base) or int(base[len("opaque"):])
         require(discriminator(mangled) == slots[slot][1], f"Reviewed name {name} has the diversity of slot {slot}")
         renames.append(f"#define {base} {name}\n")
@@ -218,6 +218,9 @@ static_assert(sizeof(IOMobileFramebufferLegacy)=={abi["instance_size"]},"Actual 
     # Helper to compile C++ with XNU IOKit flags (Linux Clang 20 compatible)
     r = json.loads((ROOT / "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json").read_text().strip().rstrip(","))
     rc_bsd = json.loads((ROOT / "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/kern_exec.o.json").read_text().strip().rstrip(","))
+    # The large kernel map keeps the macOS fileset at its linked addresses.
+    large_map = any(arg in ("ARM_LARGE_MEMORY=1", "-DARM_LARGE_MEMORY=1") for arg in r["arguments"])
+    slide = 0 if large_map else int(abi["collection_slide"], 16)
 
     def compile_c_bsd(src, dst, extra=()):
         cmd, a, i = [], rc_bsd["arguments"], 0
@@ -1135,7 +1138,15 @@ static_assert(sizeof(AppleUSBXHCI)=={xhci_abi["instance_size"]},"Original contro
     run(["xcrun", "clang", "-target", triple, "-isysroot", sdk, "-c", OUT / "original-bindings.S", "-o", OUT / "original-bindings.o"])
     run(["xcrun", "clang", "-target", triple, "-isysroot", sdk, "-c", OUT / "original-addresses.S", "-o", OUT / "original-addresses.o"])
 
-    # Preserve MinimalAppleACM prebuilt objects in archive if present
+    # Build the board's ACM objects with the current kernel layout on a fresh tree.
+    acm = DEVICE / "drivers/MinimalAppleACM"
+    if acm.is_dir():
+        compile_c_bsd(acm / "MinimalAppleACMRegistry.c", OUT / "MinimalAppleACMRegistry.o")
+        compile_cpp(acm / "MinimalAppleACM.cpp", OUT / "MinimalAppleACM.o")
+        compile_cpp(acm / "MinimalAppleACMProbe.cpp", OUT / "MinimalAppleACMProbe.o")
+        run([objcopy, "--remove-section=__DATA,__mod_init_func",
+             "--globalize-symbol=__GLOBAL__sub_I_MinimalAppleACM.cpp",
+             OUT / "MinimalAppleACM.o", OUT / "MinimalAppleACM.late.o"])
     for acm_name in ("MinimalAppleACMRegistry.o", "MinimalAppleACM.late.o", "MinimalAppleACMProbe.o"):
         acm_obj = OUT / acm_name
         if acm_obj.is_file():

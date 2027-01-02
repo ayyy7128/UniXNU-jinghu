@@ -1,0 +1,53 @@
+Subject: [PATCH] jinghu: match the E/M/P topology in the board device tree
+
+Use the X925 policy and cluster helper from the pinned XRING O1 SoC
+patch. Select the board default before parsing explicit boot overrides.
+The three CPU groups are indexed by cluster type on this platform.
+
+diff --git a/pexpert/pexpert/arm64/board_config.h b/pexpert/pexpert/arm64/board_config.h
+--- a/pexpert/pexpert/arm64/board_config.h
++++ b/pexpert/pexpert/arm64/board_config.h
+@@ -309,7 +309,9 @@
+ 
+ #define MAX_L2_CLINE                   6
+ #define MAX_CPUS                       16
+-#define MAX_CPU_CLUSTERS               2
++#define MAX_CPU_CLUSTERS               3
++#define __ARM_AMP__                    1
++#define HAS_MCORE                      1
+ 
+ #define CORE_NCTRS                     8 /* Placeholder; KPC is not enabled for this target */
+ #endif  /* ARM64_BOARD_CONFIG_BCM2837 */
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -41,6 +41,7 @@
+ #include <arm/cpuid_internal.h>
+ #include <arm/cpu_capabilities.h>
+ #include <console/serial_protos.h>
++#include <kern/ViolinSchedX925Core.h>
+ #include <kern/machine.h>
+ #include <kern/misc_protos.h>
+ #include <prng/random.h>
+@@ -1318,7 +1319,8 @@
+ #if HAS_CLUSTER
+ 		uint32_t phys_cluster_id = MPIDR_CLUSTER_ID(cpu->phys_id);
+ #else
+-		uint32_t phys_cluster_id = (cpu->cluster_type == CLUSTER_TYPE_P);
++		/* XRING O1 uses Aff1 for the CPU number. Assign clusters from the ADT. */
++		uint32_t phys_cluster_id = violin_x925_phys_cluster_id(cpu->cluster_type);
+ #endif
+ 		assert(phys_cluster_id <= MAX_CPU_CLUSTER_PHY_ID);
+ 		cpu->cluster_id = ((cluster_phys_to_logical[phys_cluster_id] == -1) ?
+diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -1400,7 +1400,7 @@
+ 
+ /* Requested policy (boot-arg violin_sched_policy / DWC3 knob sched.policy): ABI-identical to Plan E 2A */
+ extern uint32_t violin_sched_policy;
+-uint32_t violin_sched_policy = VIOLIN_X925_POLICY_A_UNIFORM;
++uint32_t violin_sched_policy = VIOLIN_X925_POLICY_B_2A;
+ /* Wave 3.0i: boot-arg violin_x925_1t (default 1) promotes requested policy 1 to X925-priority policy 3 */
+ extern uint32_t violin_x925_1t;
+ uint32_t violin_x925_1t = VIOLIN_X925_1T_DEFAULT;

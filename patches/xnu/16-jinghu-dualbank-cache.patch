@@ -1,0 +1,48 @@
+Subject: [PATCH] jinghu: use consistent cache attributes across both DRAM banks
+
+The macOS outside-memory series already implements much of patch 10.
+Apply the remaining cache policy after the board's WC and shareability
+patch. Use normal write-combining attributes for DRAM mappings and flush
+to the point of coherency on transitions away from the default type.
+
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -6067,6 +6067,12 @@
+ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
+ {
+ 	pt_entry_t pte;
++	const unsigned int type = wimg & VM_WIMG_MASK;
++	if ((type == VM_WIMG_IO || type == VM_WIMG_RT || type == VM_WIMG_POSTED ||
++	    type == VM_WIMG_POSTED_REORDERED || type == VM_WIMG_POSTED_COMBINED_REORDERED ||
++	    type == VM_WIMG_WCOMB) && (is_dram_addr(pa) || pa_valid(pa))) {
++		return ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) | ARM_PTE_NX | ARM_PTE_PNX;
++	}
+ 
+ 	switch (wimg & (VM_WIMG_MASK)) {
+ 	case VM_WIMG_IO:
+@@ -11094,9 +11100,7 @@
+ 				pmap_update_pp_attr_wimg_bits_locked(pai, cacheattr);
+ 			}
+ 
+-			if ((wimg_bits_new == VM_WIMG_RT && wimg_bits_prev != VM_WIMG_RT) ||
+-			    ((wimg_bits_new == VM_WIMG_WCOMB || wimg_bits_new == VM_WIMG_IO) &&
+-			     wimg_bits_prev != wimg_bits_new)) {
++			if (wimg_bits_new != VM_WIMG_DEFAULT && wimg_bits_prev == VM_WIMG_DEFAULT) {
+ 				rt_cache_flush_pass_needed = true;
+ 			}
+ 
+@@ -11226,12 +11230,7 @@
+ 				panic("%s: page is not managed; addr: 0x%016llx", __func__, paddr);
+ 			}
+ 
+-			if ((cacheattr & VM_WIMG_MASK) == VM_WIMG_WCOMB ||
+-			    (cacheattr & VM_WIMG_MASK) == VM_WIMG_IO) {
+-				FlushPoC_DcacheRegion(phystokv(paddr), PAGE_SIZE);
+-			} else {
+-				CleanPoC_DcacheRegion_Force_nopreempt_nohid(phystokv(paddr), PAGE_SIZE);
+-			}
++			FlushPoC_DcacheRegion(phystokv(paddr), PAGE_SIZE);
+ 
+ 			page_index++;
+ 
