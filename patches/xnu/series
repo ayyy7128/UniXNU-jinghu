@@ -15,3 +15,4 @@
 16-jinghu-dualbank-cache.patch
 soc:patches/xnu/07-xring-o1-sched-x925.patch
 17-jinghu-three-clusters.patch
+18-jinghu-builtin-boot-args.patch
