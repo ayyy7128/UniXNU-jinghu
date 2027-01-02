@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>org.unixnu.jinghu-device-icon</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/sh</string>
+        <string>-c</string>
+        <string>SRC="/Library/Application Support/JinghuStatus/pad7ultra.icns"
+RES="/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/CoreTypes-0047.bundle/Contents/Resources"
+LOG="/var/log/jinghu-device-icon.log"
+[ -s "$SRC" ] &amp;&amp; [ -d "$RES" ] || exit 0
+SRC_SHA=$(/usr/bin/shasum -a 256 "$SRC" 2&gt;/dev/null | /usr/bin/awk '{print $1}')
+[ -n "$SRC_SHA" ] || exit 0
+CHANGED=0
+for NAME in com.apple.macbookpro-dynamic-island-2026-14-silver.icns com.apple.macbookpro-dynamic-island-2026-14-space-black.icns; do
+    DST="$RES/$NAME"
+    NEED=0
+    if [ -L "$DST" ] || [ ! -f "$DST" ]; then
+        NEED=1
+    else
+        DST_SHA=$(/usr/bin/shasum -a 256 "$DST" 2&gt;/dev/null | /usr/bin/awk '{print $1}')
+        [ "$DST_SHA" = "$SRC_SHA" ] || NEED=1
+    fi
+    if [ "$NEED" -eq 1 ]; then
+        /bin/rm -f "$DST" 2&gt;/dev/null || true
+        if /bin/cp -f "$SRC" "$DST" 2&gt;/dev/null; then
+            /bin/chmod 0644 "$DST" 2&gt;/dev/null || true
+            /usr/sbin/chown 0:0 "$DST" 2&gt;/dev/null || true
+            CHANGED=1
+        fi
+    fi
+done
+if [ "$CHANGED" -eq 1 ]; then
+    /usr/bin/touch /System/Library/CoreServices/CoreTypes.bundle/Contents/Library/CoreTypes-0047.bundle 2&gt;/dev/null || true
+    /bin/rm -rf /Library/Caches/com.apple.iconservices.store /var/folders/*/*/C/com.apple.iconservices* 2&gt;/dev/null || true
+    /usr/bin/killall -9 iconservicesagent iconservicesd 2&gt;/dev/null || true
+    printf '%s [pad7-icon] installed Xiaomi Pad 7 Ultra device icon into CoreTypes-0047 (sha=%s)\n' "$(/bin/date '+%Y-%m-%d %H:%M:%S')" "$(printf '%.12s' "$SRC_SHA")" &gt;&gt; "$LOG"
+fi
+exit 0</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+</dict>
+</plist>
