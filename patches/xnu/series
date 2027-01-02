@@ -13,3 +13,5 @@
 14-jinghu-large-kernel-map.patch
 15-jinghu-early-memory-accounting.patch
 16-jinghu-dualbank-cache.patch
+soc:patches/xnu/07-xring-o1-sched-x925.patch
+17-jinghu-three-clusters.patch
