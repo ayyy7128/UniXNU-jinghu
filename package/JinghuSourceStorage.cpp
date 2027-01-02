@@ -181,12 +181,11 @@ extern size_t jinghu_dp_format_brief(char *out, size_t cap) __attribute__((weak_
  * Mirrors UniXNU-sheng/package/BootWatchdogPolicy.c:
  *  - no-lc=1: bypasses AMFI Launch Constraint checks on system/extension XPC helpers
  *  - exec-env=iconservicesagent:CI_ENABLE_MPS=0 & ci-mps=0: prevents Core Image MPS timeouts on Mali
- *  - vm_compression_limit=163840 & disable-jobs=com.apple.ReportMemoryException: matches sheng macOS 27.3
  *  - vmm-hide=...: hides kern.hv_vmm_present from ControlCenter, wifip2pd, sharingd,
  *    rapportd, corebrightnessd, FairPlay/APS/Weather so macOS enables Wi-Fi/AirPlay/Metal Tier-2.
  */
 extern "C" char PE_builtin_boot_args[] =
-    "no-lc=1 ci-mps=0 vm_compression_limit=163840 "
+    "no-lc=1 ci-mps=0 "
     "exec-env=iconservicesagent:CI_ENABLE_MPS=0 "
     "disable-jobs=com.apple.ReportMemoryException,com.apple.routined "
     "vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,accountsd,amsaccountsd,"

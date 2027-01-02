@@ -1,0 +1,212 @@
+Subject: [PATCH] jinghu: use the large arm64 kernel map with 16 KiB pages
+
+Keep the sparse secondary aperture below the kernel map. Validate every
+page of a copy through that aperture against the pmap adoption bitmap.
+Use a valid fallback wire tag when the prelinked caller has none.
+
+diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -447,6 +447,18 @@
+ ARM64_LINK_ADDR    = 0xfffffe0007004000
+ endif
+ 
++
++# Jinghu uses the iPhoneOS toolchain with the macOS target. The host
++# passes small-layout link addresses on the make command line.
++ifeq ($(MACHINE_CONFIGS),BCM2837)
++ifneq ($(filter -DXNU_TARGET_OS_OSX,$(DEPLOYMENT_TARGET_FLAGS)),)
++ifneq ($(filter -DXNU_ARM64_16K_PAGES=1,$(CFLAGS_EXTRA)),)
++override ARM64_LARGE_MEMORY = 1
++override ARM64_PLKSEG_ADDR  = 0xfffffe0004004000
++override ARM64_LINK_ADDR    = 0xfffffe0007004000
++endif
++endif
++endif
+ 
+ ifeq ($(ARM64_LARGE_MEMORY),1)
+ 	ARM64_EXTRA_BUILD_FLAGS += -DARM_LARGE_MEMORY=1
+diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -40,11 +40,13 @@
+ #endif /* ! ASSEMBLER */
+ 
+ #if defined(XNU_ARM64_16K_PAGES) && XNU_ARM64_16K_PAGES
+-/* Optional native 16 KiB CPU granule with independent 47-bit user / 39-bit kernel L1. */
++/* Optional native 16 KiB CPU granule with 47-bit user L1 and selectable kernel L1. */
+ #undef __ARM64_PMAP_SUBPAGE_L1__
+ #define __ARM_16K_PG__                 1
+ #define HAS_ARM_INDEPENDENT_TNSZ       1
++#if !defined(ARM_LARGE_MEMORY)
+ #define __ARM64_PMAP_KERN_SUBPAGE_L1__ 1
++#endif
+ #define ARM_PARAMETERIZED_PMAP         1
+ #endif
+ 
+diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
+--- a/osfmk/arm/pmap/pmap.h
++++ b/osfmk/arm/pmap/pmap.h
+@@ -109,7 +109,12 @@
+ 
+ #if defined(__arm64__)
+ 
+-#if defined(ARM_LARGE_MEMORY)
++#if defined(ARM_LARGE_MEMORY) && defined(ARM64_BOARD_CONFIG_BCM2837) && __ARM_16K_PG__
++/* DarwinBoot caps the DRAM window at 16 GiB. Even across a 64 GiB
++ * L1 boundary each of the two boot mappings needs at most two L2
++ * pages plus its root. Keep the existing eight-page collection slot. */
++#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 8)
++#elif defined(ARM_LARGE_MEMORY)
+ /*
+  * 2 L1 tables (Linear KVA and V=P), plus 2*16 L2 tables map up to (16*64GB) 1TB of DRAM
+  * Upper limit on how many pages can be consumed by bootstrap page tables
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -2226,7 +2226,15 @@
+ #endif
+ 
+ #if defined(ARM_LARGE_MEMORY)
+-	unsigned long physmap_l1_entries = ((real_phys_size + ARM64_PHYSMAP_SLIDE_RANGE) >> ARM_TT_L1_SHIFT) + 1;
++	vm_map_size_t aperture_size = real_phys_size;
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && !XNU_MONITOR
++	/* Keep the loader's secondary DRAM runs below the large kernel map.
++	 * Allow for alignment of each PTOV run and the separate outside span. */
++	arm_vm_outside_init();
++	aperture_size += PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE;
++	aperture_size += ARM_TT_TWIG_SIZE + (arm_vm_outside_end - arm_vm_outside_base);
++#endif
++	unsigned long physmap_l1_entries = ((aperture_size + ARM64_PHYSMAP_SLIDE_RANGE) >> ARM_TT_L1_SHIFT) + 1;
+ 	physmap_base = VM_MIN_KERNEL_ADDRESS - (physmap_l1_entries << ARM_TT_L1_SHIFT);
+ #else
+ 	physmap_base = phystokv(args->topOfKernelData);
+@@ -2256,6 +2264,16 @@
+ 	/* For large memory systems with no PPL such as virtual machines */
+ 	static_memory_end = phystokv(args->topOfKernelData);
+ 	physmap_end = physmap_base + real_phys_size;
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	physmap_end += PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE;
++	if (arm_vm_outside_end != 0) {
++		arm_vm_outside_va = ROUND_TWIG(physmap_end);
++		arm_vm_outside_va_end = arm_vm_outside_va + (arm_vm_outside_end - arm_vm_outside_base);
++	}
++	if (physmap_end > VM_MIN_KERNEL_ADDRESS || arm_vm_outside_va_end > VM_MIN_KERNEL_ADDRESS) {
++		panic("Jinghu physical aperture overlaps kernel");
++	}
++#endif
+ #else
+ 	static_memory_end = physmap_base + mem_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE); // worst possible case for block alignment
+ 	physmap_end = physmap_base + real_phys_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE);
+@@ -2372,7 +2390,7 @@
+ 	 *   on large memory systems the physical aperture exists separately below
+ 	 *   the rest of the kernel virtual address space
+ 	 */
+-	init_ptpages(cpu_tte, physmap_base, ROUND_L1(physmap_end), TRUE, ARM_DYNAMIC_TABLE_XN | ARM_TTE_TABLE_AP(ARM_TTE_TABLE_AP_USER_NA));
++	init_ptpages(cpu_tte, physmap_base, ROUND_L1(MAX(physmap_end, arm_vm_outside_va_end)), TRUE, ARM_DYNAMIC_TABLE_XN | ARM_TTE_TABLE_AP(ARM_TTE_TABLE_AP_USER_NA));
+ #endif
+ 
+ 
+diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -7659,6 +7659,14 @@
+ 	struct wire_copy_list_head copy_list;
+ 	TAILQ_INIT(&copy_list);
+ 	VM_MAP_LOCK_CTX_DECLARE(ctx);
++
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && defined(ARM_LARGE_MEMORY)
++	/* A prelinked caller can have no allocation site in vm_tag_bt().
++	 * Use one valid accounting tag for both wiring stages and retries. */
++	if (tag == VM_KERN_MEMORY_NONE) {
++		tag = VM_KERN_MEMORY_OSFMK;
++	}
++#endif
+ 
+ 	vmlp_api_start(VM_MAP_WIRE_IMPL);
+ 	/*
+diff --git a/osfmk/arm64/copyio_outside.h b/osfmk/arm64/copyio_outside.h
+new file mode 100644
+--- /dev/null
++++ b/osfmk/arm64/copyio_outside.h
+@@ -0,0 +1,30 @@
++#ifndef _ARM64_COPYIO_OUTSIDE_H_
++#define _ARM64_COPYIO_OUTSIDE_H_
++
++#include <arm/pmap.h>
++
++extern const vm_map_address_t arm_vm_outside_va, arm_vm_outside_va_end;
++extern const pmap_paddr_t arm_vm_outside_base;
++
++/*
++ * The secondary aperture is sparse. Its linear PTOV entry also spans
++ * reserved holes. Only pages adopted by pmap_adopt_outside_page() have
++ * their managed-page bit set. The caller has checked start + size.
++ */
++static inline bool
++copyio_in_adopted_memory(uintptr_t start, uintptr_t end)
++{
++	if (start < arm_vm_outside_va || start >= end || end > arm_vm_outside_va_end) {
++		return false;
++	}
++
++	for (uintptr_t va = trunc_page(start); va < end; va += PAGE_SIZE) {
++		pmap_paddr_t pa = arm_vm_outside_base + (va - arm_vm_outside_va);
++		if (!pmap_valid_address(pa)) {
++			return false;
++		}
++	}
++	return true;
++}
++
++#endif /* _ARM64_COPYIO_OUTSIDE_H_ */
+diff --git a/osfmk/arm64/copyio.c b/osfmk/arm64/copyio.c
+--- a/osfmk/arm64/copyio.c
++++ b/osfmk/arm64/copyio.c
+@@ -37,6 +37,9 @@
+ #include <san/kasan.h>
+ #include <arm/pmap.h>
+ #include <arm64/speculation.h>
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && defined(ARM_LARGE_MEMORY)
++#include <arm64/copyio_outside.h>
++#endif
+ 
+ #undef copyin
+ #undef copyout
+@@ -325,6 +328,11 @@
+ 	    (VM_KERNEL_STRIP_PTR(kernel_addr_last) <= VM_MAX_KERNEL_ADDRESS);
+ 	bool in_physmap = (VM_KERNEL_STRIP_PTR(kernel_addr) >= physmap_base) &&
+ 	    (VM_KERNEL_STRIP_PTR(kernel_addr_last) <= physmap_end);
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && defined(ARM_LARGE_MEMORY)
++	if (__improbable(!in_kva && !in_physmap)) {
++		in_physmap = copyio_in_adopted_memory(kernel_addr, kernel_addr_last);
++	}
++#endif
+ 
+ 	if (__improbable(!(in_kva || in_physmap))) {
+ 		panic("%s(%p, %lu) - kaddr not in kernel", __func__,
+diff --git a/osfmk/tests/vm_parameter_validation_kern.c b/osfmk/tests/vm_parameter_validation_kern.c
+--- a/osfmk/tests/vm_parameter_validation_kern.c
++++ b/osfmk/tests/vm_parameter_validation_kern.c
+@@ -2,6 +2,9 @@
+ #include <kern/thread_test_context.h>
+ 
+ #include "vm_parameter_validation.h"
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && defined(ARM_LARGE_MEMORY)
++#include <arm64/copyio_outside.h>
++#endif
+ 
+ #pragma clang diagnostic ignored "-Wdeclaration-after-statement"
+ #pragma clang diagnostic ignored "-Wincompatible-function-pointer-types"
+@@ -615,6 +618,11 @@
+ 	    (VM_KERNEL_STRIP_PTR(kernel_addr_last) <= VM_MAX_KERNEL_ADDRESS);
+ 	bool in_physmap = (VM_KERNEL_STRIP_PTR(kernel_addr) >= physmap_base) &&
+ 	    (VM_KERNEL_STRIP_PTR(kernel_addr_last) <= physmap_end);
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && defined(ARM_LARGE_MEMORY)
++	if (__improbable(!in_kva && !in_physmap)) {
++		in_physmap = copyio_in_adopted_memory((uintptr_t)kernel_addr, kernel_addr_last);
++	}
++#endif
+ 
+ 	if (!(in_kva || in_physmap)) {
+ 		return true;
