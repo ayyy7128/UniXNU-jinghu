@@ -12,3 +12,4 @@
 13-jinghu-desktop-vm.patch
 14-jinghu-large-kernel-map.patch
 15-jinghu-early-memory-accounting.patch
+16-jinghu-dualbank-cache.patch
