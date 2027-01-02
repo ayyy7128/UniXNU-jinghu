@@ -50,6 +50,11 @@ if [ -n "$PHYS_STORE" ]; then
     PHYS_WHOLE="$(diskutil info "$PHYS_STORE" 2>/dev/null | awk -F': *' '/Part of Whole/{print $2; exit}' | tr -d '[:space:]')"
 fi
 
+FORCE=0
+if [ "${1:-}" = "--force" ] || [ "${1:-}" = "-f" ]; then
+    FORCE=1
+fi
+
 extract_bytes() {
     # 从 "Disk Size: 212.6 GB (212550549504 Bytes) ..." 提取括号里的字节数
     printf '%s\n' "$1" | awk -F'[()]' '/(Disk Size|Container Total Space|Total Size):/{
@@ -63,8 +68,53 @@ extract_bytes() {
     }'
 }
 
+extract_cont_total_bytes() {
+    # 仅匹配 APFS 卷/容器真实的 Container Total Space（避免误读整盘合成后的 Disk Size）
+    printf '%s\n' "$1" | awk -F'[()]' '/Container Total Space:/{
+        for (i=2; i<=NF; i+=2) {
+            if ($i ~ /Bytes/) {
+                gsub(/[^0-9]/, "", $i);
+                print $i;
+                exit;
+            }
+        }
+    }'
+}
+
+extract_apfs_ceiling_bytes() {
+    # 从 diskutil apfs list 的 "Size (Capacity Ceiling): 68719476736 B (68.7 GB)" 提取字节数
+    printf '%s\n' "$1" | awk '/Capacity Ceiling/{
+        for (i=1; i<=NF; i++) {
+            if ($i ~ /^[0-9]+$/ && $(i+1) == "B") {
+                print $i;
+                exit;
+            }
+        }
+    }'
+}
+
+get_df_bytes() {
+    df -k "$1" 2>/dev/null | awk 'NR==2 && $2 ~ /^[0-9]+$/ { printf "%.0f\n", $2 * 1024.0 }'
+}
+
 INFO_CONT="$(diskutil info "$CONTAINER_DISK" 2>/dev/null || true)"
-CONT_BYTES="$(extract_bytes "$INFO_CONT")"
+VOL_CONT_BYTES="$(extract_cont_total_bytes "$INFO_DATA")"
+APFS_CEIL_BYTES="$(extract_apfs_ceiling_bytes "$APFS_INFO")"
+DF_BYTES="$(get_df_bytes "$DATA_MOUNT")"
+
+# 优先取真实 APFS 挂载容量与容器上限的最小值，绝不被 diskutil info 合成容器的 "Disk Size" 误导
+CONT_BYTES=""
+for cand in "$DF_BYTES" "$VOL_CONT_BYTES" "$APFS_CEIL_BYTES"; do
+    if [ -n "$cand" ] && [ "$cand" -gt 0 ] 2>/dev/null; then
+        if [ -z "$CONT_BYTES" ] || [ "$cand" -lt "$CONT_BYTES" ]; then
+            CONT_BYTES="$cand"
+        fi
+    fi
+done
+if [ -z "$CONT_BYTES" ]; then
+    CONT_BYTES="$(extract_bytes "$INFO_CONT")"
+fi
+
 WHOLE_BYTES=""
 if [ -n "$PHYS_WHOLE" ]; then
     INFO_WHOLE="$(diskutil info "$PHYS_WHOLE" 2>/dev/null || true)"
@@ -79,14 +129,14 @@ echo "  • 数据卷挂载点 ：${DATA_MOUNT}"
 echo "  • APFS 容器盘符：/dev/${CONTAINER_DISK}"
 [ -n "${PHYS_STORE}" ] && echo "  • 底层 APFS 分区：/dev/${PHYS_STORE}（所属整盘 /dev/${PHYS_WHOLE}）"
 if [ -n "$CONT_BYTES" ]; then
-    echo "  • 当前容器容量 ：$(to_gib "$CONT_BYTES")"
+    echo "  • 当前可用容器容量：$(to_gib "$CONT_BYTES")"
 fi
 if [ -n "$WHOLE_BYTES" ]; then
-    echo "  • 底层磁盘总容 ：$(to_gib "$WHOLE_BYTES")"
+    echo "  • 底层磁盘总容量  ：$(to_gib "$WHOLE_BYTES")"
 fi
 
 # 2. 判断是否存在可补全的未分配空间
-if [ -n "$CONT_BYTES" ] && [ -n "$WHOLE_BYTES" ]; then
+if [ "$FORCE" = "0" ] && [ -n "$CONT_BYTES" ] && [ -n "$WHOLE_BYTES" ]; then
     DELTA=$((WHOLE_BYTES - CONT_BYTES))
     # 预留 512 MiB 容差（GPT/分区对齐开销）
     if [ "$DELTA" -le 536870912 ]; then
@@ -99,13 +149,14 @@ if [ -n "$CONT_BYTES" ] && [ -n "$WHOLE_BYTES" ]; then
             echo "       原本数据盘已占 64 GiB，剩余不足 1 GiB 故无可扩空间）。"
         else
             echo "✓ 你的 APFS 容器已经用满底层全部空间（$(to_gib "$CONT_BYTES")），无需重复扩容！"
+            echo "  （若 df -h 显示仍小于底层磁盘容量，可加 --force 强制执行扩容）"
         fi
         echo ""
         echo "当前磁盘使用情况："
         df -h "$DATA_MOUNT"
         exit 0
     fi
-    echo "  • 预计新增空间 ：+$(to_gib "$DELTA")"
+    echo "  • 预计新增空间    ：+$(to_gib "$DELTA")"
 fi
 
 # 3. 提权并执行在线无损扩容
@@ -125,20 +176,26 @@ echo ""
 echo "扩容前状态："
 df -h "$DATA_MOUNT"
 
+BEFORE_DF="${DF_BYTES:-0}"
 echo ""
 echo "[3/4] 正在执行：$SUDO diskutil apfs resizeContainer $CONTAINER_DISK 0 ..."
-if ! $SUDO diskutil apfs resizeContainer "$CONTAINER_DISK" 0; then
+RESIZE_OK=0
+if $SUDO diskutil apfs resizeContainer "$CONTAINER_DISK" 0; then
+    RESIZE_OK=1
+fi
+
+AFTER_DF="$(get_df_bytes "$DATA_MOUNT")"
+if [ "$RESIZE_OK" = "0" ] || { [ -n "$AFTER_DF" ] && [ -n "$WHOLE_BYTES" ] && [ $((WHOLE_BYTES - AFTER_DF)) -gt 536870912 ] && [ "$AFTER_DF" -le "$BEFORE_DF" ]; }; then
     echo ""
-    echo "[!] 直接扩容 APFS 容器返回错误。"
     if [ -n "$PHYS_STORE" ] && [ "$PHYS_STORE" != "$CONTAINER_DISK" ]; then
-        echo "    正在尝试以底层 Physical Store ($PHYS_STORE) 重试一次..."
+        echo "[!] 正在尝试以底层 Physical Store (/dev/${PHYS_STORE}) 执行扩容..."
         if ! $SUDO diskutil apfs resizeContainer "$PHYS_STORE" 0; then
-            echo "[!] 重试仍未成功。请将上方完整报错截图反馈，或先检查："
-            echo "    diskutil list $PHYS_WHOLE"
+            echo "[!] 扩容未成功。请将上方完整报错截图反馈，并附带："
+            echo "    diskutil list ${PHYS_WHOLE} && diskutil apfs list ${CONTAINER_DISK}"
             exit 1
         fi
     else
-        echo "    请将上方完整报错截图反馈。"
+        echo "[!] 扩容未成功。请将上方完整报错截图反馈。"
         exit 1
     fi
 fi
@@ -148,9 +205,9 @@ echo ""
 echo "[4/4] 扩容完成！扩容后状态："
 df -h "$DATA_MOUNT"
 
-NEW_CONT_BYTES="$(extract_bytes "$(diskutil info "$CONTAINER_DISK" 2>/dev/null || true)")"
-if [ -n "$NEW_CONT_BYTES" ]; then
-    echo "  • 扩容后 APFS 容器总容量：$(to_gib "$NEW_CONT_BYTES")"
+NEW_DF_BYTES="$(get_df_bytes "$DATA_MOUNT")"
+if [ -n "$NEW_DF_BYTES" ]; then
+    echo "  • 扩容后数据卷总容量：$(to_gib "$NEW_DF_BYTES")"
 fi
 
 echo "============================================================"
