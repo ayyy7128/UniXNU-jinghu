@@ -42,8 +42,14 @@ kern_return_t kernel_thread_start_priority(thread_continue_t continuation,
                                            void *parameter,
                                            integer_t priority,
                                            thread_t *new_thread);
+extern void *cpu_to_processor(int cpu);
+extern void recount_processor_usage(void *pr_recount, void *usage_out, uint64_t *idle_time_mach);
 extern volatile uint32_t xring_mali_ready;
 extern volatile uint32_t xring_mali_submits __attribute__((weak_import));
+extern volatile uint64_t xring_mali_busy_us_total __attribute__((weak_import));
+extern uint64_t xring_mali_inflight_elapsed_us(void) __attribute__((weak_import));
+extern void xring_mali_set_pwroff_active(bool active) __attribute__((weak_import));
+extern volatile uint64_t xring_mali_pwroff_updates __attribute__((weak_import));
 extern volatile uint64_t xring_mali_job_irq_count __attribute__((weak_import));
 extern volatile uint64_t xring_mali_irq_wakes __attribute__((weak_import));
 extern volatile uint64_t xring_mali_dirty_sync_calls __attribute__((weak_import));
@@ -294,12 +300,13 @@ static const int32_t kOledMarketingTable[17] __attribute__((section("__DATA_CONS
 };
 
 /* =========================================================================
- * 2. XRING O1 CPU + Mali G925 GPU + LPDDR5T-8533 DVFS Boost
+ * 2. XRING O1 PM V10 Per-Cluster CPU + Mali G925 GPU + LPDDR5T DVFS & 22-Ch TSENS
  * ========================================================================= */
 constexpr uint64_t kFidBl31CpuProfileGet = 0xC3002400ULL;
 constexpr uint64_t kVoteXctrlCpuPhys     = 0xEB010000ULL;
 constexpr uint64_t kVoteXctrlDdrPhys     = 0xC0003000ULL;
 constexpr uint64_t kLpisActrlPhys        = 0xE1508000ULL;
+constexpr uint64_t kTsensRoPhys          = 0xEB00A000ULL; /* NS-EL1 RO window ONLY (0xEB00A000..0xEB00A2FF) */
 constexpr uint32_t kVoteMmioSize         = 0x1000u;
 constexpr uint32_t kVoteM2ValidBit       = 0x00010000u;
 constexpr uint32_t kVoteM2ArbStride      = 0xC0u;
@@ -308,6 +315,26 @@ constexpr uint32_t kVoteDdrCh1Max        = 0x2B0u; /* m2_arbiter1 Ch1 KERNEL ONL
 constexpr uint32_t kVoteDdrCh1Min        = 0x2B4u;
 constexpr uint32_t kVoteDdrCh1Dmd        = 0x2B8u;
 constexpr uint32_t kLpisDdrFreqOff       = 0x794u;
+constexpr uint32_t kProcPrRecountOff     = 0x5B8u; /* Verified from _processor_cpu_load_info in XNU 26C5035r */
+
+/* Verified exact XRING O1 OPP tables (MHz / Mbps) */
+static const uint32_t kOppCpu0[10] = { 334u, 418u, 557u, 643u, 835u, 1037u, 1229u, 1411u, 1603u, 1795u };
+static const uint32_t kOppCpu1[10] = { 418u, 557u, 691u, 845u, 1018u, 1200u, 1363u, 1536u, 1718u, 1891u };
+static const uint32_t kOppCpu2[16] = { 691u, 816u, 941u, 1142u, 1344u, 1555u, 1728u, 1901u,
+                                       2083u, 2237u, 2381u, 2544u, 2678u, 2813u, 2928u, 3043u };
+static const uint32_t kOppCpu3[11] = { 1891u, 2045u, 2198u, 2400u, 2592u, 2794u, 2976u, 3149u, 3264u, 3398u, 3590u };
+static const uint32_t kOppL3[10]   = { 239u, 334u, 418u, 595u, 768u, 941u, 1133u, 1286u, 1440u, 1594u };
+static const uint32_t kOppGpu[10]  = { 209u, 279u, 334u, 442u, 557u, 672u, 806u, 960u, 1075u, 1200u };
+static const uint32_t kOppDdr[10]  = { 836u, 1672u, 2133u, 2750u, 3608u, 4200u, 5472u, 6400u, 8533u, 9600u };
+
+enum JinghuPmRegime : uint32_t {
+    kPmRegScreenOff    = 0u,
+    kPmRegStaticIdle   = 1u,
+    kPmRegUiActive     = 2u,
+    kPmRegPureCpu1T    = 3u,
+    kPmRegPureCpuMc    = 4u,
+    kPmRegGpuCompute   = 5u,
+};
 
 static char gDpuRoStr[256] = "unprobed";
 static void publishPerfPropsToBacklight();
@@ -317,10 +344,20 @@ static bool gGpuPostVoted = false;
 static volatile uint8_t *gCpuVoteVa = nullptr;
 static volatile uint8_t *gDdrVoteVa = nullptr;
 static volatile uint8_t *gLpisVoteVa = nullptr;
+static volatile uint8_t *gTsensRoVa = nullptr;
 static bool gDvfsGovStarted = false;
 static uint32_t gActiveDvfsTier = 2u;
+static uint32_t gPmRegime = kPmRegUiActive;
+static int32_t  gPmSocMaxC = 0;
+static uint32_t gPmLastCpuBusyMax = 0u;
+static uint32_t gPmLastGpuBusyPm = 0u;
+static uint32_t gVotedCpu[5] = { 0u, 0u, 0u, 0u, 0u };
+static uint32_t gVotedGpu = 0u;
+static uint32_t gVotedDdr = 0u;
+static uint32_t gVotedDdrMax = 9600u;
 static IOLock *gDvfsWakeLock = nullptr;
 static volatile uint32_t gDvfsTouchKick = 0u;
+static volatile uint32_t gDvfsActivityWake = 0u;
 static volatile uint32_t gDisplayBlanked = 0u;
 
 static inline uint32_t mmioRd32(volatile uint8_t *base, uint32_t off)
@@ -335,6 +372,56 @@ static inline void mmioWr32(volatile uint8_t *base, uint32_t off, uint32_t val)
     __asm__ volatile("dmb st" ::: "memory");
     *reinterpret_cast<volatile uint32_t *>(base + off) = val;
     __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static inline uint32_t pickOppGe(const uint32_t *tbl, uint32_t cnt, uint32_t target)
+{
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        if (tbl[i] >= target) return tbl[i];
+    }
+    return tbl[cnt - 1u];
+}
+
+static inline uint32_t pickOppForBusy(const uint32_t *tbl, uint32_t cnt, uint32_t curFreq,
+                                      uint32_t busyPm, uint32_t headroomNum, uint32_t floorFreq)
+{
+    uint32_t want = floorFreq;
+    if (busyPm >= 880u) {
+        want = tbl[cnt - 1u];
+    } else if (busyPm > 20u) {
+        uint64_t scaled = (static_cast<uint64_t>(curFreq) * static_cast<uint64_t>(busyPm) *
+                           static_cast<uint64_t>(headroomNum)) / 100000ULL;
+        if (scaled > want) want = static_cast<uint32_t>(scaled);
+    }
+    return pickOppGe(tbl, cnt, want);
+}
+
+static uint64_t sampleCpuIdleMach(int cpu)
+{
+    void *proc = cpu_to_processor(cpu);
+    if (!proc) return 0ULL;
+    uint64_t usageBuf[8] = {};
+    uint64_t idleMach = 0ULL;
+    recount_processor_usage(static_cast<uint8_t *>(proc) + kProcPrRecountOff, usageBuf, &idleMach);
+    return idleMach;
+}
+
+static int32_t readSocMaxTempC()
+{
+    if (!gTsensRoVa) return 0;
+    int32_t maxC = -100;
+    bool any = false;
+    for (uint32_t ch = 0u; ch < 22u; ++ch) {
+        uint32_t msg = mmioRd32(gTsensRoVa, ch * 4u);
+        if ((msg & (1u << 31)) == 0u) continue;
+        int32_t raw = static_cast<int32_t>((msg >> 14) & 0x1FFu);
+        if (raw & 0x100) raw |= ~0x1FF;
+        if (raw >= 5 && raw <= 125) {
+            if (!any || raw > maxC) maxC = raw;
+            any = true;
+        }
+    }
+    return any ? maxC : 0;
 }
 
 static bool sampleCpuClusterMhz(uint32_t cluster, uint32_t *mhzOut, uint32_t *mvOut)
@@ -382,14 +469,13 @@ static uint32_t readLiveDdrMbps(volatile uint8_t *lpisVa)
 
 static uint32_t targetGpuMhzForMode(uint32_t mode)
 {
-    if (mode >= 3u) return 1200u; /* opp@9 verified sustainable non-turbo max */
-    if (mode >= 2u) return 1200u; /* opp@9: +25% Liquid Glass shader throughput */
-    return 806u;                  /* opp@6 balanced */
+    if (mode >= 2u) return 1200u;
+    return 806u;
 }
 
 static uint32_t targetDdrMbpsForMode(uint32_t mode)
 {
-    if (mode >= 2u) return 9600u; /* UEFI boots jinghu at LPDDR5T-9600; keep full 9600 Mbps */
+    if (mode >= 2u) return 9600u;
     return 6400u;
 }
 
@@ -414,85 +500,105 @@ static void dvfsEnsureMapped()
         vm_offset_t va = ml_io_map(static_cast<vm_offset_t>(kLpisActrlPhys), kVoteMmioSize);
         if (va) gLpisVoteVa = reinterpret_cast<volatile uint8_t *>(va);
     }
+    if (!gTsensRoVa) {
+        vm_offset_t va = ml_io_map(static_cast<vm_offset_t>(kTsensRoPhys), kVoteMmioSize);
+        if (va) gTsensRoVa = reinterpret_cast<volatile uint8_t *>(va);
+    }
 }
 
-static void applyDvfsTier(uint32_t tier, bool verboseLog)
+static void commitDvfsDomains(const uint32_t cpu[5], uint32_t gpu, uint32_t ddr, uint32_t ddrMax,
+                              uint32_t regime, bool forceAll, bool verboseLog)
 {
     dvfsEnsureMapped();
     if (!gCpuVoteVa && !gDdrVoteVa) return;
 
-    /* Verified XRING O1 OPP tiers from Pad 7 Ultra live_fdt.dts:
-     *   Tier 0 (Cool Idle)     : A520=1037 A725L=1200 A725H=1344 X925=1891 L3=960  GPU=384  DDR=3200
-     *   Tier 1 (Balanced)      : A520=1411 A725L=1536 A725H=2083 X925=2592 L3=1200 GPU=960  DDR=6400
-     *   Tier 2 (Full Turbo)    : A520=1795 A725L=1891 A725H=3043 X925=3398 L3=1594 GPU=1200 DDR=9600 */
-    uint32_t tgtC0 = 1795u, tgtC1 = 1891u, tgtC2 = 3043u, tgtC3 = 3398u, tgtL3 = 1594u;
-    uint32_t tgtGpu = targetGpuMhzForMode(gDvfsTargetMode);
-    uint32_t tgtDdr = targetDdrMbpsForMode(gDvfsTargetMode);
-
-    if (tier == 0u) {
-        tgtC0 = 1037u; tgtC1 = 1200u; tgtC2 = 1344u; tgtC3 = 1891u; tgtL3 = 960u;
-        tgtGpu = 384u; tgtDdr = 3200u;
-    } else if (tier == 1u) {
-        tgtC0 = 1411u; tgtC1 = 1536u; tgtC2 = 2083u; tgtC3 = 2592u; tgtL3 = 1200u;
-        tgtGpu = 960u; tgtDdr = 6400u;
-    }
-
     if (gCpuVoteVa) {
-        uint32_t rb0 = writeCpuArbDmd(gCpuVoteVa, 0u, tgtC0);
-        uint32_t rb1 = writeCpuArbDmd(gCpuVoteVa, 1u, tgtC1);
-        uint32_t rb2 = writeCpuArbDmd(gCpuVoteVa, 2u, tgtC2);
-        uint32_t rb3 = writeCpuArbDmd(gCpuVoteVa, 3u, tgtC3);
-        uint32_t rbl = writeCpuArbDmd(gCpuVoteVa, 4u, tgtL3);
-        uint32_t rbg = writeCpuArbDmd(gCpuVoteVa, 6u, tgtGpu);
-        jinghu_dvfs_gpu_post_voted = rbg;
-        if (verboseLog) {
-            printf("[JINGHU_DVFS] tier=%u vote rb=(%u,%u,%u,%u,L3=%u,G=%u) ddr=%u\n",
-                   tier, rb0, rb1, rb2, rb3, rbl, rbg, tgtDdr);
+        for (uint32_t i = 0u; i < 5u; ++i) {
+            if (forceAll || gVotedCpu[i] != cpu[i]) {
+                (void)writeCpuArbDmd(gCpuVoteVa, i, cpu[i]);
+                gVotedCpu[i] = cpu[i];
+            }
+            jinghu_dvfs_cpu_mhz[i] = cpu[i];
+        }
+        if (forceAll || gVotedGpu != gpu) {
+            uint32_t rbg = writeCpuArbDmd(gCpuVoteVa, 6u, gpu);
+            gVotedGpu = gpu;
+            jinghu_dvfs_gpu_post_voted = rbg;
         }
     }
-
-    if (gDdrVoteVa) {
-        const uint32_t maxWord = kVoteM2ValidBit | 9600u;
-        const uint32_t dmdWord = kVoteM2ValidBit | (tgtDdr & 0xFFFFu);
+    if (gDdrVoteVa && (forceAll || gVotedDdr != ddr || gVotedDdrMax != ddrMax)) {
+        const uint32_t maxWord = kVoteM2ValidBit | (ddrMax & 0xFFFFu);
+        const uint32_t dmdWord = kVoteM2ValidBit | (ddr & 0xFFFFu);
         mmioWr32(gDdrVoteVa, kVoteDdrCh1Max, maxWord);
         mmioWr32(gDdrVoteVa, kVoteDdrCh1Min, dmdWord);
         mmioWr32(gDdrVoteVa, kVoteDdrCh1Dmd, dmdWord);
+        gVotedDdr = ddr;
+        gVotedDdrMax = ddrMax;
     }
 
-    gActiveDvfsTier = tier;
-    jinghu_dvfs_mode = tier;
-    /* Update cached target clocks immediately without 2ms IODelay + 5 BL31 SMC traps on every boost;
-     * live BL31 SMC readback still runs on boot and every 10s telemetry tick. */
-    jinghu_dvfs_cpu_mhz[0] = tgtC0;
-    jinghu_dvfs_cpu_mhz[1] = tgtC1;
-    jinghu_dvfs_cpu_mhz[2] = tgtC2;
-    jinghu_dvfs_cpu_mhz[3] = tgtC3;
-    jinghu_dvfs_cpu_mhz[4] = tgtL3;
+    gPmRegime = regime;
+    uint32_t effTier = 0u;
+    if (regime == kPmRegScreenOff || regime == kPmRegStaticIdle) {
+        effTier = 0u;
+    } else if (cpu[3] >= 2976u || gpu >= 806u || ddr >= 8533u) {
+        effTier = 2u;
+    } else {
+        effTier = 1u;
+    }
+    gActiveDvfsTier = effTier;
+    jinghu_dvfs_mode = effTier;
+    if (verboseLog) {
+        printf("[JINGHU_PMV10] reg=%u cpu=(%u,%u,%u,%u,L3=%u) gpu=%u ddr=%u/%u soc=%dC\n",
+               regime, cpu[0], cpu[1], cpu[2], cpu[3], cpu[4], gpu, ddr, ddrMax, gPmSocMaxC);
+    }
+}
+
+static void applyDvfsTier(uint32_t tier, bool verboseLog)
+{
+    uint32_t cpu[5] = { 1795u, 1891u, 3043u, 3398u, 1594u };
+    uint32_t gpu = targetGpuMhzForMode(gDvfsTargetMode);
+    uint32_t ddr = targetDdrMbpsForMode(gDvfsTargetMode);
+    uint32_t reg = kPmRegUiActive;
+    if (tier == 0u) {
+        cpu[0] = 334u; cpu[1] = 418u; cpu[2] = 691u; cpu[3] = 1891u; cpu[4] = 239u;
+        gpu = 209u; ddr = 836u; reg = kPmRegStaticIdle;
+    } else if (tier == 1u) {
+        cpu[0] = 1037u; cpu[1] = 1200u; cpu[2] = 1728u; cpu[3] = 2400u; cpu[4] = 768u;
+        gpu = 442u; ddr = 4200u; reg = kPmRegUiActive;
+    }
+    commitDvfsDomains(cpu, gpu, ddr, 9600u, reg, true, verboseLog);
     (void)readLiveDdrMbps(gLpisVoteVa);
 }
 
 static void jinghuDvfsGovWorker(void *, wait_result_t)
 {
-    /* Keep full Tier 2 turbo for the first 45s so macOS desktop boot & login stay fluid */
-    IOSleep(45000);
+    /* Keep full boot performance for the first 35s so macOS desktop boot & login stay fast */
+    IOSleep(35000);
 
+    uint64_t prevMach = mach_absolute_time();
+    uint64_t prevIdle[10] = {};
+    for (int c = 0; c < 10; ++c) prevIdle[c] = sampleCpuIdleMach(c);
+    uint64_t prevGpuBusyUs = (&xring_mali_busy_us_total != nullptr) ? __atomic_load_n(&xring_mali_busy_us_total, __ATOMIC_ACQUIRE) : 0ULL;
     uint64_t prevFrames = __atomic_load_n(&jinghu_fastfb_frames, __ATOMIC_RELAXED);
     uint64_t prevTbuFlips = (&jinghu_dpu_tbu_flips != nullptr) ? jinghu_dpu_tbu_flips : 0ULL;
-    uint32_t prevSubs = (&xring_mali_submits != nullptr) ? xring_mali_submits : 0u;
     uint32_t prevContacts = (&jinghu_touch_contacts != nullptr) ? jinghu_touch_contacts : 0u;
-    uint32_t holdTurboTicks = 0u;
-    uint32_t holdBalTicks = 0u;
-    bool thermalHotCap0 = false;
-    bool thermalWarmCap1 = false;
-    uint32_t transitionCount = 0u;
+
+    uint32_t emaCluster[4] = { 0u, 0u, 0u, 0u };
+    uint32_t emaGpuPm = 0u;
+    uint64_t touchBoostUntilNs = 0ULL;
+    uint64_t lastTsensNs = 0ULL;
+    uint64_t lastTelemetryNs = 0ULL;
+    uint32_t lastRegime = kPmRegUiActive;
+    uint32_t transitionLogs = 0u;
     uint32_t ticks = 0u;
 
     for (;;) {
         const bool preScreenOff = (__atomic_load_n(&gDisplayBlanked, __ATOMIC_ACQUIRE) != 0u);
-        const uint32_t sleepMs = preScreenOff ? 1000u : 100u;
+        const uint32_t sleepMs = preScreenOff ? 250u : ((lastRegime == kPmRegStaticIdle) ? 64u : 32u);
         if (gDvfsWakeLock) {
             IOLockLock(gDvfsWakeLock);
-            if (__atomic_load_n(&gDvfsTouchKick, __ATOMIC_ACQUIRE) == 0u) {
+            if (__atomic_load_n(&gDvfsTouchKick, __ATOMIC_ACQUIRE) == 0u &&
+                __atomic_load_n(&gDvfsActivityWake, __ATOMIC_ACQUIRE) == 0u) {
                 uint64_t dl = 0ULL;
                 clock_interval_to_deadline(sleepMs, kMillisecondScale, &dl);
                 (void)IOLockSleepDeadline(gDvfsWakeLock, const_cast<uint32_t *>(&gDvfsTouchKick), dl, THREAD_UNINT);
@@ -502,87 +608,202 @@ static void jinghuDvfsGovWorker(void *, wait_result_t)
             IOSleep(sleepMs);
         }
         ticks++;
-        const uint32_t kicked = __atomic_exchange_n(&gDvfsTouchKick, 0u, __ATOMIC_ACQ_REL);
+
+        const uint64_t nowMach = mach_absolute_time();
+        uint64_t dtMach = (nowMach > prevMach) ? (nowMach - prevMach) : 1ULL;
+        uint64_t dtNs = 0ULL, nowNs = 0ULL;
+        absolutetime_to_nanoseconds(dtMach, &dtNs);
+        absolutetime_to_nanoseconds(nowMach, &nowNs);
+        if (dtNs < 4000000ULL) dtNs = 4000000ULL;
+        prevMach = nowMach;
+
+        const uint32_t touchKicked = __atomic_exchange_n(&gDvfsTouchKick, 0u, __ATOMIC_ACQ_REL);
+        (void)__atomic_exchange_n(&gDvfsActivityWake, 0u, __ATOMIC_ACQ_REL);
+        const uint32_t curContacts = (&jinghu_touch_contacts != nullptr) ? jinghu_touch_contacts : 0u;
+        const bool realTouch = (touchKicked != 0u) || (curContacts != prevContacts);
+        prevContacts = curContacts;
+        if (realTouch) {
+            /* Crisp 450 ms UI interactive boost (instead of old 2.5s full-turbo + 2.0s Tier 1!) */
+            touchBoostUntilNs = nowNs + 450000000ULL;
+        }
+
+        /* 1. Sample exact 10-core per-cluster real CPU busy (0..1000 pm) via XNU recount */
+        uint32_t rawCluster[4] = { 0u, 0u, 0u, 0u };
+        uint32_t activeClusters = 0u;
+        for (int c = 0; c < 10; ++c) {
+            uint64_t curIdle = sampleCpuIdleMach(c);
+            uint64_t dIdle = (curIdle >= prevIdle[c]) ? (curIdle - prevIdle[c]) : dtMach;
+            prevIdle[c] = curIdle;
+            uint32_t busy = (dIdle >= dtMach) ? 0u : static_cast<uint32_t>(((dtMach - dIdle) * 1000ULL) / dtMach);
+            if (busy > 1000u) busy = 1000u;
+            uint32_t cl = (c < 2) ? 0u : ((c < 4) ? 1u : ((c < 8) ? 2u : 3u));
+            if (busy > rawCluster[cl]) rawCluster[cl] = busy;
+        }
+        uint32_t maxCpuBusy = 0u;
+        for (uint32_t cl = 0u; cl < 4u; ++cl) {
+            if (rawCluster[cl] >= emaCluster[cl]) {
+                emaCluster[cl] = rawCluster[cl]; /* Instant scale-up */
+            } else {
+                emaCluster[cl] = (emaCluster[cl] * 3u + rawCluster[cl]) / 4u; /* Smooth decay */
+            }
+            if (emaCluster[cl] > maxCpuBusy) maxCpuBusy = emaCluster[cl];
+            if (emaCluster[cl] >= 220u) activeClusters++;
+        }
+        gPmLastCpuBusyMax = maxCpuBusy;
+
+        /* 2. Sample real Mali GPU busy % (NOT raw submit count!) */
+        const uint64_t curGpuBusyUs = (&xring_mali_busy_us_total != nullptr)
+            ? __atomic_load_n(&xring_mali_busy_us_total, __ATOMIC_ACQUIRE) : 0ULL;
+        const uint64_t inflightUs = (&xring_mali_inflight_elapsed_us != nullptr)
+            ? xring_mali_inflight_elapsed_us() : 0ULL;
+        const uint64_t dtUs = dtNs / 1000ULL;
+        uint64_t dGpuUs = (curGpuBusyUs >= prevGpuBusyUs) ? (curGpuBusyUs - prevGpuBusyUs) : 0ULL;
+        prevGpuBusyUs = curGpuBusyUs;
+        if (inflightUs > 0ULL) {
+            uint64_t addInf = (inflightUs > dtUs) ? dtUs : inflightUs;
+            dGpuUs += addInf;
+        }
+        uint32_t rawGpuPm = (dtUs > 0ULL) ? static_cast<uint32_t>((dGpuUs * 1000ULL) / dtUs) : 0u;
+        if (rawGpuPm > 1000u) rawGpuPm = 1000u;
+        if (rawGpuPm >= emaGpuPm) {
+            emaGpuPm = rawGpuPm;
+        } else {
+            emaGpuPm = (emaGpuPm * 3u + rawGpuPm) / 4u;
+        }
+        gPmLastGpuBusyPm = emaGpuPm;
+
         const uint64_t curFrames = __atomic_load_n(&jinghu_fastfb_frames, __ATOMIC_RELAXED);
         const uint64_t curTbuFlips = (&jinghu_dpu_tbu_flips != nullptr) ? jinghu_dpu_tbu_flips : 0ULL;
-        const uint32_t curSubs = (&xring_mali_submits != nullptr) ? xring_mali_submits : 0u;
-        const uint32_t curContacts = (&jinghu_touch_contacts != nullptr) ? jinghu_touch_contacts : 0u;
-        const int32_t tempC10 = (&xring_batt_temp_c10 != nullptr) ? xring_batt_temp_c10 : 250;
-
         const uint64_t dFrames = ((curFrames >= prevFrames) ? (curFrames - prevFrames) : 0ULL) +
                                  ((curTbuFlips >= prevTbuFlips) ? (curTbuFlips - prevTbuFlips) : 0ULL);
-        const uint32_t dSubs = curSubs - prevSubs;
-        const uint32_t dContacts = curContacts - prevContacts;
         prevFrames = curFrames;
         prevTbuFlips = curTbuFlips;
-        prevSubs = curSubs;
-        prevContacts = curContacts;
 
+        /* 3. Sample 22-ch SoC TSENS every 500 ms + live 2S battery temp */
+        if (lastTsensNs == 0ULL || (nowNs - lastTsensNs) >= 500000000ULL) {
+            int32_t sc = readSocMaxTempC();
+            if (sc > 0) gPmSocMaxC = sc;
+            lastTsensNs = nowNs;
+        }
+        const int32_t socC = gPmSocMaxC;
+        const int32_t battC10 = (&xring_batt_temp_c10 != nullptr) ? xring_batt_temp_c10 : 280;
+
+        /* 4. Classify PM V10 Regime */
         const bool screenOff = (__atomic_load_n(&gDisplayBlanked, __ATOMIC_ACQUIRE) != 0u);
-        const bool realInput = (kicked != 0u || dContacts > 0u);
-        const bool heavyUi   = (dFrames >= 4ULL || dSubs >= 8u);  /* >=40 FPS animation / unlock / settings / drag */
-        const bool lightUi   = (dFrames >= 2ULL || dSubs >= 3u);  /* 20-35 FPS wallpaper / video; 2-3Hz cursor drops to Tier 0 */
-
+        const bool touchBoost = (!screenOff) && (nowNs < touchBoostUntilNs);
+        uint32_t regime = kPmRegStaticIdle;
         if (screenOff) {
-            holdTurboTicks = 0u;
-            holdBalTicks = 0u;
-        } else if (realInput) {
-            if (holdTurboTicks < 25u) holdTurboTicks = 25u; /* 2.5s responsive touch/burst boost */
-            if (holdBalTicks < 45u)   holdBalTicks = 45u;
-        } else if (heavyUi) {
-            if (holdTurboTicks < 20u) holdTurboTicks = 20u; /* 2.0s smooth transition/scroll burst */
-            if (holdBalTicks < 40u)   holdBalTicks = 40u;
-        } else if (lightUi) {
-            /* Passive 30 FPS wallpaper/video stays in cool Tier 1 Balanced (960MHz GPU), never pinning max Turbo */
-            if (holdBalTicks < 22u)   holdBalTicks = 22u;
+            regime = kPmRegScreenOff;
+        } else if (emaGpuPm >= 280u) {
+            regime = kPmRegGpuCompute;
+        } else if (touchBoost || (emaGpuPm >= 140u && dFrames > 0ULL)) {
+            regime = kPmRegUiActive;
+        } else if (maxCpuBusy >= 260u) {
+            regime = (activeClusters >= 2u) ? kPmRegPureCpuMc : kPmRegPureCpu1T;
+        } else {
+            regime = kPmRegStaticIdle;
         }
 
-        uint32_t wantTier = 0u;
-        if (holdTurboTicks > 0u && !screenOff) {
-            wantTier = 2u;
-            holdTurboTicks--;
-            if (holdBalTicks > 0u) holdBalTicks--;
-        } else if (holdBalTicks > 0u && !screenOff) {
-            wantTier = 1u;
-            holdBalTicks--;
+        /* 5. Independent Per-Cluster CPU + L3 + GPU + DDR OPP selection */
+        uint32_t wantCpu[5] = { 334u, 418u, 691u, 1891u, 239u };
+        uint32_t wantGpu = 209u;
+        uint32_t wantDdr = 836u;
+        uint32_t ddrMax = 9600u;
+        bool wantMaliPwroffActive = false; /* false = 800us aggressive shader power-off! */
+
+        if (regime == kPmRegScreenOff) {
+            /* All domains at true hardware minimum OPP */
+        } else {
+            const uint32_t cFloor0 = (regime == kPmRegUiActive) ? 835u  : 334u;
+            const uint32_t cFloor1 = (regime == kPmRegUiActive) ? 1018u : 418u;
+            const uint32_t cFloor2 = (regime == kPmRegUiActive) ? 1555u : 691u;
+            const uint32_t cFloor3 = (regime == kPmRegUiActive) ? 2400u : 1891u;
+
+            const uint32_t cur0 = gVotedCpu[0] ? gVotedCpu[0] : 835u;
+            const uint32_t cur1 = gVotedCpu[1] ? gVotedCpu[1] : 1018u;
+            const uint32_t cur2 = gVotedCpu[2] ? gVotedCpu[2] : 1555u;
+            const uint32_t cur3 = gVotedCpu[3] ? gVotedCpu[3] : 2400u;
+
+            wantCpu[0] = pickOppForBusy(kOppCpu0, 10u, cur0, emaCluster[0], 125u, cFloor0);
+            wantCpu[1] = pickOppForBusy(kOppCpu1, 10u, cur1, emaCluster[1], 125u, cFloor1);
+            wantCpu[2] = pickOppForBusy(kOppCpu2, 16u, cur2, emaCluster[2], 125u, cFloor2);
+            const bool allowX925Turbo = (regime == kPmRegPureCpu1T) && (emaCluster[3] >= 900u) &&
+                                        (socC > 0 && socC < 80) && (battC10 < 395);
+            wantCpu[3] = pickOppForBusy(kOppCpu3, allowX925Turbo ? 11u : 10u, cur3, emaCluster[3], 125u, cFloor3);
+
+            /* L3 tracks highest active CPU cluster */
+            uint32_t l3Floor = (regime == kPmRegUiActive) ? 768u : 239u;
+            if (maxCpuBusy >= 700u) l3Floor = 1440u;
+            else if (maxCpuBusy >= 400u) l3Floor = 1133u;
+            else if (maxCpuBusy >= 180u) l3Floor = 595u;
+            wantCpu[4] = pickOppGe(kOppL3, 10u, l3Floor);
+
+            /* GPU strictly tracks real Mali busy % (light Edge repaints stay at 209-334 MHz!) */
+            uint32_t gFloor = 209u;
+            if (regime == kPmRegGpuCompute) {
+                gFloor = 672u;
+                wantMaliPwroffActive = true;
+            } else if (regime == kPmRegUiActive) {
+                gFloor = 442u;
+                wantMaliPwroffActive = true;
+            }
+            const uint32_t curG = gVotedGpu ? gVotedGpu : 334u;
+            wantGpu = pickOppForBusy(kOppGpu, 10u, curG, emaGpuPm, 135u, gFloor);
+            if (gDvfsTargetMode == 1u && wantGpu > 806u) wantGpu = 806u;
+
+            /* DDR tracks actual memory pressure (GPU compute / multi-core CPU / scanout) */
+            if (regime == kPmRegGpuCompute) {
+                wantDdr = (emaGpuPm >= 600u) ? 9600u : 6400u;
+            } else if (regime == kPmRegPureCpuMc) {
+                wantDdr = (maxCpuBusy >= 650u) ? 8533u : 5472u;
+            } else if (regime == kPmRegPureCpu1T) {
+                wantDdr = (maxCpuBusy >= 750u) ? 6400u : 4200u;
+            } else if (regime == kPmRegUiActive) {
+                wantDdr = (emaGpuPm >= 200u || maxCpuBusy >= 500u) ? 6400u : 4200u;
+            } else {
+                /* STATIC_IDLE: drop to true low-power LPDDR5T (1672 if scanning out, 836 if quiet!) */
+                wantDdr = (dFrames > 0ULL) ? 1672u : 836u;
+            }
+            if (gDvfsTargetMode == 1u && wantDdr > 6400u) wantDdr = 6400u;
         }
 
-        /* Hardware thermal guardrails from live 2S bq27z561 battery temp */
-        if (tempC10 >= 420) {
-            thermalHotCap0 = true;
-        } else if (tempC10 <= 400) {
-            thermalHotCap0 = false;
+        /* 6. Monotonic SoC TSENS + Battery thermal derating (strictly preserves hardware redlines) */
+        if (socC >= 95 || battC10 >= 435) {
+            if (wantCpu[2] > 1344u) wantCpu[2] = 1344u;
+            if (wantCpu[3] > 1891u) wantCpu[3] = 1891u;
+            if (wantGpu > 334u) wantGpu = 334u;
+            ddrMax = 4200u;
+            if (wantDdr > 4200u) wantDdr = 4200u;
+        } else if (socC >= 90 || battC10 >= 420) {
+            if (wantCpu[2] > 1901u) wantCpu[2] = 1901u;
+            if (wantCpu[3] > 2198u) wantCpu[3] = 2198u;
+            if (wantGpu > 557u) wantGpu = 557u;
+            ddrMax = 6400u;
+            if (wantDdr > 6400u) wantDdr = 6400u;
+        } else if (socC >= 85 || battC10 >= 400) {
+            if (wantCpu[2] > 2544u) wantCpu[2] = 2544u;
+            if (wantCpu[3] > 2794u) wantCpu[3] = 2794u;
+            if (wantGpu > 806u) wantGpu = 806u;
+            ddrMax = 8533u;
+            if (wantDdr > 8533u) wantDdr = 8533u;
         }
-        if (tempC10 >= 385) {
-            thermalWarmCap1 = true;
-        } else if (tempC10 <= 365) {
-            thermalWarmCap1 = false;
-        }
-        uint32_t maxTier = thermalHotCap0 ? 0u : (thermalWarmCap1 ? 1u : 2u);
-        if (wantTier > maxTier) wantTier = maxTier;
 
-        if (wantTier != gActiveDvfsTier) {
-            transitionCount++;
-            applyDvfsTier(wantTier, transitionCount <= 24u);
+        /* 7. Toggle Mali MCU shader power-off timer (800 us idle vs 10 ms active) */
+        if (&xring_mali_set_pwroff_active != nullptr && xring_mali_ready != 0u) {
+            xring_mali_set_pwroff_active(wantMaliPwroffActive);
         }
 
-        if (!screenOff && (ticks == 50u || ticks == 200u || (ticks % 100u) == 0u)) {
-            uint32_t liveCpu[5] = {};
-            sampleAllCpuMhz(liveCpu);
+        const bool regChanged = (regime != lastRegime);
+        if (regChanged) {
+            lastRegime = regime;
+            if (transitionLogs < 24u) transitionLogs++;
+        }
+        commitDvfsDomains(wantCpu, wantGpu, wantDdr, ddrMax, regime, false, regChanged && transitionLogs <= 24u);
+
+        if (!screenOff && (lastTelemetryNs == 0ULL || (nowNs - lastTelemetryNs) >= 5000000000ULL)) {
+            lastTelemetryNs = nowNs;
             (void)readLiveDdrMbps(gLpisVoteVa);
             publishPerfPropsToBacklight();
-            if (ticks == 50u || ticks == 200u) {
-                const uint64_t mirq = (&xring_mali_job_irq_count != nullptr) ? xring_mali_job_irq_count : 0ULL;
-                const uint64_t mwake = (&xring_mali_irq_wakes != nullptr) ? xring_mali_irq_wakes : 0ULL;
-                const uint32_t mstorm = (&xring_mali_irq_storm_trips != nullptr) ? xring_mali_irq_storm_trips : 0u;
-                const uint32_t mtpc = (&xring_mali_tpc_applied != nullptr) ? xring_mali_tpc_applied : 0u;
-                printf("[JINGHU_PERF_STAT] t=%us tier=%u ddr=%u fastfb=(w%u,%lluus,f=%llu) mali_irq=(j=%llu,w=%llu,storm=%u,tpc=%u)\n",
-                       35u + ticks / 10u, gActiveDvfsTier, jinghu_dvfs_ddr_mbps,
-                       jinghu_fastfb_workers, static_cast<unsigned long long>(jinghu_fastfb_last_us),
-                       static_cast<unsigned long long>(curFrames),
-                       static_cast<unsigned long long>(mirq), static_cast<unsigned long long>(mwake),
-                       mstorm, mtpc);
-            }
         }
     }
 }
@@ -1090,8 +1311,6 @@ static void publishPerfPropsToBacklight()
     const uint64_t mwake = (&xring_mali_irq_wakes != nullptr) ? xring_mali_irq_wakes : 0ULL;
     const uint32_t mstorm = (&xring_mali_irq_storm_trips != nullptr) ? xring_mali_irq_storm_trips : 0u;
     const uint32_t mtpc = (&xring_mali_tpc_applied != nullptr) ? xring_mali_tpc_applied : 0u;
-    const uint32_t sclk = (&jinghu_touch_sclk_khz != nullptr) ? jinghu_touch_sclk_khz : 0u;
-    const uint32_t full = (&jinghu_touch_full_frame != nullptr) ? jinghu_touch_full_frame : 0u;
     const uint64_t tbuF = (&jinghu_dpu_tbu_flips != nullptr) ? jinghu_dpu_tbu_flips : 0ULL;
     const uint64_t tbuH = (&jinghu_dpu_tbu_hits != nullptr) ? jinghu_dpu_tbu_hits : 0ULL;
     const uint64_t tbuM = (&jinghu_dpu_tbu_misses != nullptr) ? jinghu_dpu_tbu_misses : 0ULL;
@@ -1102,15 +1321,17 @@ static void publishPerfPropsToBacklight()
     const uint64_t mDirty = (&xring_mali_dirty_sync_calls != nullptr) ? xring_mali_dirty_sync_calls : 0ULL;
     const uint64_t mSeed = (&xring_mali_seed_skips != nullptr) ? xring_mali_seed_skips : 0ULL;
     const uint64_t mFb = (&xring_mali_fallback_sync_bos != nullptr) ? xring_mali_fallback_sync_bos : 0ULL;
-    snprintf(buf, sizeof(buf), "j=%llu w=%llu s=%u tpc=%u ms=%llu/%llu/%llu tbu=%llu(%llu/%llu,e%u/%x/%x,di=%llu) tch=%u/f%u fb=w%u/%lluus t=%u",
+    const uint64_t mPwroff = (&xring_mali_pwroff_updates != nullptr) ? xring_mali_pwroff_updates : 0ULL;
+    snprintf(buf, sizeof(buf), "j=%llu w=%llu s=%u tpc=%u ms=%llu/%llu/%llu tbu=%llu(%llu/%llu,e%u/%x/%x,di=%llu) pm=R%u/c%u,%u,%u,%u/g%u/d%u/u%u,%u/s%dC/po%llu t=%u",
              static_cast<unsigned long long>(mirq), static_cast<unsigned long long>(mwake),
              mstorm, mtpc,
              static_cast<unsigned long long>(mDirty), static_cast<unsigned long long>(mSeed),
              static_cast<unsigned long long>(mFb),
              static_cast<unsigned long long>(tbuF), static_cast<unsigned long long>(tbuH),
              static_cast<unsigned long long>(tbuM), tbuE, tbuDbg, tbuSt, static_cast<unsigned long long>(dIrq),
-             sclk, full, jinghu_fastfb_workers,
-             static_cast<unsigned long long>(jinghu_fastfb_last_us), gActiveDvfsTier);
+             gPmRegime, gVotedCpu[0], gVotedCpu[1], gVotedCpu[2], gVotedCpu[3],
+             gVotedGpu, jinghu_dvfs_ddr_mbps, gPmLastCpuBusyMax, gPmLastGpuBusyPm, gPmSocMaxC,
+             static_cast<unsigned long long>(mPwroff), gActiveDvfsTier);
     gOledBacklight->setProperty("jinghu-dpu-ro", gDpuRoStr);
     gOledBacklight->setProperty("jinghu-perf-diag", buf);
     if (&jinghu_stylus_diag_str != nullptr && jinghu_stylus_diag_str[0] != '\0') {
@@ -1150,16 +1371,16 @@ extern "C" void jinghu_dvfs_poll_mali(void)
     gGpuPostVoted = true;
     dvfsEnsureMapped();
     if (!gCpuVoteVa) return;
-    const uint32_t tgtGpu = (gActiveDvfsTier == 0u) ? 384u : ((gActiveDvfsTier == 1u) ? 806u : targetGpuMhzForMode(gDvfsTargetMode));
+    const uint32_t tgtGpu = gVotedGpu ? gVotedGpu : 442u;
     uint32_t rbg = writeCpuArbDmd(gCpuVoteVa, 6u, tgtGpu);
     jinghu_dvfs_gpu_post_voted = rbg;
-    printf("[JINGHU_DVFS] GPU_POST_PWR tier=%u tgt=%uMHz rb=%uMHz\n", gActiveDvfsTier, tgtGpu, rbg);
+    printf("[JINGHU_DVFS] GPU_POST_PWR reg=%u tgt=%uMHz rb=%uMHz\n", gPmRegime, tgtGpu, rbg);
 }
 
 extern "C" void jinghu_dvfs_touch_kick(void)
 {
-    if (!gDvfsWakeLock || __atomic_load_n(&jinghu_dvfs_mode, __ATOMIC_RELAXED) >= 2u) return;
-    if (__atomic_load_n(&gDisplayBlanked, __ATOMIC_RELAXED) != 0u) return;
+    if (!gDvfsWakeLock) return;
+    if (__atomic_load_n(&gDisplayBlanked, __ATOMIC_ACQUIRE) != 0u) return;
     if (__atomic_exchange_n(&gDvfsTouchKick, 1u, __ATOMIC_ACQ_REL) == 0u) {
         IOLockLock(gDvfsWakeLock);
         IOLockWakeup(gDvfsWakeLock, const_cast<uint32_t *>(&gDvfsTouchKick), true);
@@ -1169,29 +1390,9 @@ extern "C" void jinghu_dvfs_touch_kick(void)
 
 extern "C" void jinghu_dvfs_activity_kick(void)
 {
-    /* Lock-free burst detector: if >= 10 Mali submits / DPU flips occur inside a 50 ms window
-     * while in Tier 0 or Tier 1, wake the DVFS governor immediately instead of waiting 100 ms!
-     * Single 1.5s menu-bar repaints (2-3 calls) & 30 FPS passive wallpaper (3-5 calls / 50 ms)
-     * never trip this, so idle drops cleanly to Tier 0/1 while real 60-120 FPS animations boost fast. */
-    if (!gDvfsWakeLock || __atomic_load_n(&jinghu_dvfs_mode, __ATOMIC_RELAXED) >= 2u) return;
-    if (__atomic_load_n(&gDisplayBlanked, __ATOMIC_RELAXED) != 0u) return;
-    static volatile uint64_t sWinStartAbs = 0ULL;
-    static volatile uint32_t sWinCount = 0u;
-    static uint64_t sWin50msAbs = 0ULL;
-    if (__builtin_expect(sWin50msAbs == 0ULL, 0)) {
-        nanoseconds_to_absolutetime(50000000ULL, &sWin50msAbs);
-    }
-    const uint64_t now = mach_absolute_time();
-    const uint64_t start = __atomic_load_n(&sWinStartAbs, __ATOMIC_RELAXED);
-    if (now < start || (now - start) > sWin50msAbs) {
-        __atomic_store_n(&sWinStartAbs, now, __ATOMIC_RELAXED);
-        __atomic_store_n(&sWinCount, 1u, __ATOMIC_RELAXED);
-        return;
-    }
-    if (__atomic_add_fetch(&sWinCount, 1u, __ATOMIC_RELAXED) >= 10u) {
-        __atomic_store_n(&sWinCount, 0u, __ATOMIC_RELAXED);
-        jinghu_dvfs_touch_kick();
-    }
+    /* PM V10: NEVER wake or forge a turbo boost from passive Mali/DPU submits!
+     * Real 32ms/64ms recount+Mali busy% sampling + instant touch_kick handles all bursts cleanly
+     * without letting background 100 FPS browser animations wake the governor or pin Turbo. */
 }
 
 extern "C" void jinghu_oled_set_refresh(uint32_t hz)

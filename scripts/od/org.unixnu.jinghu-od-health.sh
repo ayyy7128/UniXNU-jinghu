@@ -18,6 +18,43 @@ if [ -x /Library/PrivilegedHelperTools/org.unixnu.jinghu-esp-bootstrap.pl ]; the
     /usr/bin/perl /Library/PrivilegedHelperTools/org.unixnu.jinghu-esp-bootstrap.pl --log "$LOG" >/dev/null 2>&1 || true
 fi
 
+# Step 0.5: Ensure custom Xiaomi Pad 7 Ultra device icon persists in writable CoreTypes-0047 firmlink
+ensure_pad7_device_icon() {
+    src="/Library/Application Support/JinghuStatus/pad7ultra.icns"
+    res_dir="/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/CoreTypes-0047.bundle/Contents/Resources"
+    [ -s "$src" ] || return 0
+    [ -d "$res_dir" ] || return 0
+    src_sha=$(/usr/bin/shasum -a 256 "$src" 2>/dev/null | /usr/bin/awk '{print $1}')
+    [ -n "$src_sha" ] || return 0
+    changed=0
+    for name in com.apple.macbookpro-dynamic-island-2026-14-silver.icns com.apple.macbookpro-dynamic-island-2026-14-space-black.icns; do
+        dst="$res_dir/$name"
+        need=0
+        if [ -L "$dst" ] || [ ! -f "$dst" ]; then
+            need=1
+        else
+            dst_sha=$(/usr/bin/shasum -a 256 "$dst" 2>/dev/null | /usr/bin/awk '{print $1}')
+            [ "$dst_sha" = "$src_sha" ] || need=1
+        fi
+        if [ "$need" -eq 1 ]; then
+            /bin/rm -f "$dst" 2>/dev/null || true
+            if /bin/cp -f "$src" "$dst" 2>/dev/null; then
+                /bin/chmod 0644 "$dst" 2>/dev/null || true
+                /usr/sbin/chown 0:0 "$dst" 2>/dev/null || true
+                changed=1
+            fi
+        fi
+    done
+    if [ "$changed" -eq 1 ]; then
+        /usr/bin/touch /System/Library/CoreServices/CoreTypes.bundle/Contents/Library/CoreTypes-0047.bundle 2>/dev/null || true
+        /bin/rm -rf /Library/Caches/com.apple.iconservices.store 2>/dev/null || true
+        /usr/bin/killall -9 iconservicesagent iconservicesd 2>/dev/null || true
+        printf '%s [pad7-icon] installed Xiaomi Pad 7 Ultra device icon into CoreTypes-0047 (sha=%s)\n' \
+            "$(date '+%Y-%m-%d %H:%M:%S')" "$(printf '%.12s' "$src_sha")" >> "$LOG"
+    fi
+}
+ensure_pad7_device_icon
+
 RESTART_WHITELIST="dasd cloudd accountsd secd akd bird apsd coreduetd duetexpertd nsurlsessiond"
 LAST_OD_PID=""
 

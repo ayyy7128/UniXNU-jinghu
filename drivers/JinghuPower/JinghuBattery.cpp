@@ -170,6 +170,7 @@ struct PdSinkState {
     bool lastDataRoleDfp = false;
     bool force5vSafe = false;
     bool softResetTried = false;
+    bool buck12vTried = false;
     uint8_t collapseCount = 0u;
     uint32_t last9vReqMs = 0u;
     uint32_t lastDetachMs = 0u;
@@ -212,12 +213,12 @@ static uint32_t battNowMs()
 static void resetPdSinkState()
 {
     const uint32_t nowMs = battNowMs();
-    if (gPdSink.last9vReqMs != 0u &&
+    if (gCp.state == kCpIdle && gPdSink.last9vReqMs != 0u &&
         static_cast<uint32_t>(nowMs - gPdSink.last9vReqMs) < 3500u) {
         if (gPdSink.collapseCount < 10u) gPdSink.collapseCount++;
-        if (gPdSink.collapseCount >= 2u && !gPdSink.force5vSafe) {
+        if (gPdSink.collapseCount >= 3u && !gPdSink.force5vSafe) {
             gPdSink.force5vSafe = true;
-            printf("[JINGHU_PD] WARN: VBUS collapsed %ux after 9V request -> locking safe 5V PD until >10s unplug\n",
+            printf("[JINGHU_PD] WARN: VBUS collapsed %ux after HV request -> locking safe 5V PD until >5s unplug\n",
                    static_cast<unsigned>(gPdSink.collapseCount));
         }
     }
@@ -227,6 +228,7 @@ static void resetPdSinkState()
     gPdSink.ovp14Ready = false;
     gPdSink.lastDataRoleDfp = false;
     gPdSink.softResetTried = false;
+    gPdSink.buck12vTried = false;
     gPdSink.reqMv = 5000u;
     gPdSink.reqMa = 2000u;
     gPdSink.ppsCount = 0u;
@@ -488,9 +490,68 @@ static void drainPdRxTxBurst(XringI2cBus *bus6, uint32_t maxSteps, uint32_t dela
              gPdSink.rpMa);
 }
 
+/* Select highest-wattage Fixed PDO <= maxMv (up to 12.5V when SC6601A+SC8577 14V OVP is verified).
+ * Bypasses XringPdSinkCore.h's 9.5V Stage-1 clamp so 12V/3A (36W) PD adapters work at full buck power,
+ * and allows upgrading cleanly back from 5V -> 12V/9V after SC8577 2:1 CP teardown! */
+static bool requestBestBuckFixedPdo(XringI2cBus *bus6, uint32_t maxMv)
+{
+    if (!bus6 || !bus6->isReady() || !gPdSink.initialized || !gPdSink.pdCtx.contract_active) return false;
+    if (!gPdSink.ovp14Ready || gPdSink.force5vSafe) return false;
+    if (gCp.state == kCpActive || gCp.state == kCpPpsRamping || gCp.vbuspIsolated) return false;
+    if (maxMv > kPdStage1BuckMaxMv) maxMv = kPdStage1BuckMaxMv;
+
+    int bestIdx = -1;
+    uint64_t bestMw = 0ULL;
+    for (uint8_t i = 0u; i < gPdSink.pdCtx.num_pdos && i < XRING_PD_MAX_PDOS; ++i) {
+        const xring_pd_pdo_t &p = gPdSink.pdCtx.pdos[i];
+        if (p.kind != XRING_PD_PDO_FIXED) continue;
+        if (p.max_mv < 8500u || p.max_mv > maxMv) continue;
+        uint32_t effMa = (p.max_ma > 3000u) ? 3000u : p.max_ma;
+        if (effMa < 1000u) continue;
+        uint64_t mw = static_cast<uint64_t>(p.max_mv) * static_cast<uint64_t>(effMa);
+        if (bestIdx < 0 || mw > bestMw || (mw == bestMw && p.max_mv > gPdSink.pdCtx.pdos[bestIdx].max_mv)) {
+            bestIdx = static_cast<int>(i);
+            bestMw = mw;
+        }
+    }
+    if (bestIdx < 0) return false;
+    const xring_pd_pdo_t &sel = gPdSink.pdCtx.pdos[bestIdx];
+    if (!gPdSink.pdCtx.contract_is_pps && gPdSink.pdCtx.contract_mv >= sel.max_mv) {
+        return false; /* Already on optimal Fixed PDO */
+    }
+
+    uint32_t reqMa = (sel.max_ma > 3000u) ? 3000u : sel.max_ma;
+    if (reqMa < 500u) reqMa = 500u;
+    uint32_t rdo = xring_pd_make_fixed_rdo(sel.pos, reqMa, reqMa);
+    xring_pd_tx_frame_t tx = {};
+    gPdSink.pdCtx.req_is_pps = false;
+    gPdSink.pdCtx.req_pos = sel.pos;
+    gPdSink.pdCtx.req_mv = sel.max_mv;
+    gPdSink.pdCtx.req_ma = reqMa;
+    gPdSink.pdCtx.state = XRING_PD_ST_SENT_REQUEST;
+    gPdSink.pdCtx.state_enter_ms = battNowMs();
+    xring_pd_sink_emit_data(&gPdSink.pdCtx, XRING_PD_DATA_REQUEST, &rdo, 1u, &tx);
+    if (!tx.has_tx) return false;
+
+    jinghu_i2c6_lock();
+    bool txOk = sc660xTxFrameLocked(bus6, tx);
+    jinghu_i2c6_unlock();
+    if (!txOk) return false;
+    drainPdRxTxBurst(bus6, 45u, 15u);
+    if (gPdSink.pdCtx.contract_active && !gPdSink.pdCtx.contract_is_pps && gPdSink.pdCtx.contract_mv >= 8500u) {
+        gPdSink.last9vReqMs = battNowMs();
+        printf("[JINGHU_PD] Buck Fixed PDO upgrade -> F%u %umV/%umA\n",
+               sel.pos, gPdSink.pdCtx.contract_mv, gPdSink.pdCtx.contract_ma);
+        return true;
+    }
+    return false;
+}
+
 static void teardownSc8577Cp(XringI2cBus *bus6, XringI2cBus *bus9, const char *reason, uint32_t cooldownMs)
 {
     const bool wasActive = (gCp.state == kCpActive || gCp.state == kCpPpsRamping || gCp.vbuspIsolated);
+    const bool isDetachOrOtg = (reason != nullptr) &&
+        (strcmp(reason, "unplug") == 0 || strcmp(reason, "otg") == 0);
     if (bus9 && gCp.present && gI2c9Lock) {
         IOLockLock(gI2c9Lock);
         (void)sc8577UpdateBitsLocked(bus9, kCpRegChgCtrl, 0x10u, 0x00u); /* CHG_EN=0 immediately */
@@ -523,20 +584,22 @@ static void teardownSc8577Cp(XringI2cBus *bus6, XringI2cBus *bus9, const char *r
         jinghu_usb_set_vbusp_gpio(false); /* Reconnect SC6601A buck safely at <= 10.5V */
         gCp.vbuspIsolated = false;
     }
+    bool passOvpOk = false;
     if (bus9 && gCp.present && gI2c9Lock) {
         IOLockLock(gI2c9Lock);
-        sc8577SetBuckPassThroughLocked(bus9);
+        passOvpOk = sc8577SetBuckPassThroughLocked(bus9);
         IOLockUnlock(gI2c9Lock);
     }
     if (wasActive && bus6 && bus6->isReady()) {
-        /* Re-enable SC6601A buck charging */
+        /* Re-arm 14V OVP + re-enable SC6601A buck charging */
         jinghu_i2c6_lock();
+        (void)bus6->writeReg8(XRING_SC6601A_ADDR7, kScRegVacVbusOvp, 0x43u);
         uint8_t r3c = 0u;
         if (bus6->readReg8(XRING_SC6601A_ADDR7, kScRegChgCtrl, &r3c)) {
             (void)bus6->writeReg8(XRING_SC6601A_ADDR7, kScRegChgCtrl, static_cast<uint8_t>((r3c & ~0xA2u) | 0x01u));
         }
         jinghu_i2c6_unlock();
-        printf("[JINGHU_CP] TEARDOWN (%s) -> 5V/buck vbus=%umV iso=%u\n",
+        printf("[JINGHU_CP] TEARDOWN (%s) -> buck vbus=%umV iso=%u\n",
                reason ? reason : "?", gCp.vbusMv, gCp.vbuspIsolated ? 1u : 0u);
     }
     gCp.state = (cooldownMs > 0u) ? kCpCooldown : kCpIdle;
@@ -546,6 +609,12 @@ static void teardownSc8577Cp(XringI2cBus *bus6, XringI2cBus *bus9, const char *r
     gCp.rampTicks = 0u;
     snprintf(gCp.lastReason, sizeof(gCp.lastReason), "%s", reason ? reason : "idle");
     updateCpDiagStr();
+
+    /* Immediately restore 12V/9V Fixed PD for fast buck charging instead of staying stuck at 5V! */
+    if (wasActive && !isDetachOrOtg && !gCp.vbuspIsolated && passOvpOk && bus6 && bus6->isReady()) {
+        gPdSink.ovp14Ready = !gPdSink.force5vSafe;
+        (void)requestBestBuckFixedPdo(bus6, kPdStage1BuckMaxMv);
+    }
 }
 
 static uint32_t gSc8577LastReprobeMs = 0u;
@@ -621,22 +690,25 @@ static void tickSc8577DirectCharge(XringI2cBus *bus6, XringI2cBus *bus9,
         gCp.state = kCpIdle;
     }
 
-    /* Hard envelope guardrails for 2S pack + SC8577 2:1 direct charge */
-    const bool envSafe = (packMv >= 6600u && packMv <= 8720u) &&
-                         (socPct <= 88u) &&
-                         (tempCentiC >= 1000 && tempCentiC <= 4100);
+    /* Hard envelope guardrails for O80 2S Si-C pack (live_fdt FV = 4530mV/cell = 9060mV pack;
+     * SC8577 BAT_OVP_ALM = 9200mV, BAT_OVP = 9300mV). Keep 120mV margin below FV! */
+    const bool envSafe = (packMv >= 6600u && packMv <= 8940u) &&
+                         (socPct <= 93u) &&
+                         (tempCentiC >= 1000 && tempCentiC <= 4150);
     if (!envSafe) {
         if (gCp.state == kCpActive || gCp.state == kCpPpsRamping || gCp.vbuspIsolated) {
-            teardownSc8577Cp(bus6, bus9, (socPct > 88u || packMv > 8720u) ? "taper_done" : "temp_env", 30000u);
+            teardownSc8577Cp(bus6, bus9, (socPct > 93u || packMv > 8940u) ? "taper_done" : "temp_env", 30000u);
         }
         return;
     }
 
-    /* Compute thermal + SOC tapered target input current (IBUS on 2:1 pump -> IBAT ~ 2x IBUS) */
+    /* Smooth 4-stage thermal + SOC tapered target input current (IBUS on 2:1 pump -> IBAT ~ 2x IBUS) */
     uint32_t targetIbusMa = gCp.maxTargetMa;
-    if (tempCentiC >= 3900 || socPct >= 80u || packMv >= 8580u) {
+    if (tempCentiC >= 4000 || socPct >= 91u || packMv >= 8860u) {
+        if (targetIbusMa > 1500u) targetIbusMa = 1500u; /* ~27W CV taper (still well above system draw!) */
+    } else if (tempCentiC >= 3900 || socPct >= 85u || packMv >= 8760u) {
         if (targetIbusMa > 2500u) targetIbusMa = 2500u; /* ~44W */
-    } else if (tempCentiC >= 3600 || socPct >= 70u || packMv >= 8450u) {
+    } else if (tempCentiC >= 3650 || socPct >= 75u || packMv >= 8620u) {
         if (targetIbusMa > 3500u) targetIbusMa = 3500u; /* ~62W */
     }
 
@@ -687,13 +759,14 @@ static void tickSc8577DirectCharge(XringI2cBus *bus6, XringI2cBus *bus9,
         gCp.vbuspIsolated = true;
         gCp.apdoPos = pos;
         gCp.apdoMinMv = minMv;
-        gCp.apdoMaxMv = (maxMv > 19600u) ? 19600u : maxMv;
+        gCp.apdoMaxMv = (maxMv > 19800u) ? 19800u : maxMv;
         gCp.apdoMaxMa = maxMa;
 
-        /* Step 3: Request safe initial PPS voltage (2 * packMv + 400mV) @ 3000 mA */
-        uint32_t initMv = packMv * 2u + 400u;
+        /* Step 3: Request safe initial PPS voltage (2 * packMv + 440mV) @ 3000 mA */
+        uint32_t initMv = packMv * 2u + 440u;
         if (initMv < 14000u) initMv = 14000u;
-        if (initMv > 18600u) initMv = 18600u;
+        if (initMv > 19200u) initMv = 19200u;
+        if (initMv > gCp.apdoMaxMv) initMv = gCp.apdoMaxMv;
         initMv = (initMv / 20u) * 20u;
         uint32_t initMa = (targetIbusMa < 3000u) ? targetIbusMa : 3000u;
         if (initMa > gCp.apdoMaxMa) initMa = gCp.apdoMaxMa;
@@ -712,7 +785,8 @@ static void tickSc8577DirectCharge(XringI2cBus *bus6, XringI2cBus *bus9,
             teardownSc8577Cp(bus6, bus9, "pps_tx_fail", 15000u);
             return;
         }
-        drainPdRxTxBurst(bus6, 30u, 15u);
+        /* Wait up to 975ms (exits immediately on PS_RDY) so 120W chargers slewing 9V->18V never falsely trip pps_reject! */
+        drainPdRxTxBurst(bus6, 65u, 15u);
         if (!gPdSink.pdCtx.contract_active || !gPdSink.pdCtx.contract_is_pps) {
             teardownSc8577Cp(bus6, bus9, "pps_reject", 20000u);
             return;
@@ -811,16 +885,18 @@ static void tickSc8577DirectCharge(XringI2cBus *bus6, XringI2cBus *bus9,
         gCp.noSwitchTicks = 0u;
     }
 
-    /* Closed-loop PPS voltage/current tracking */
+    /* Closed-loop PPS voltage/current tracking (proportional step; zero 8620-8680mV deadzone!) */
     uint32_t wantMv = gCp.reqMv;
-    uint32_t maxAllowedV = packMv * 2u + 1800u;
+    uint32_t maxAllowedV = packMv * 2u + 2200u;
     if (maxAllowedV > gCp.apdoMaxMv) maxAllowedV = gCp.apdoMaxMv;
-    if (maxAllowedV > 19600u) maxAllowedV = 19600u;
+    if (maxAllowedV > 19800u) maxAllowedV = 19800u;
 
-    if (packMv >= 8680u || gCp.ibusMa > targetIbusMa + 200u) {
+    if (packMv >= 8920u || gCp.ibusMa > targetIbusMa + 200u || gCp.tdieC10 >= 780u) {
         wantMv = (wantMv >= 14100u) ? (wantMv - 100u) : 14000u;
-    } else if (gCp.ibusMa + 250u < targetIbusMa && wantMv + 100u <= maxAllowedV && packMv < 8620u) {
-        wantMv += 100u;
+    } else if (packMv < 8900u && gCp.tdieC10 < 750u && gCp.ibusMa + 80u < targetIbusMa && wantMv < maxAllowedV) {
+        uint32_t deficit = targetIbusMa - gCp.ibusMa;
+        uint32_t stepMv = (deficit >= 700u) ? 200u : ((deficit >= 220u) ? 100u : 40u);
+        wantMv = (wantMv + stepMv <= maxAllowedV) ? (wantMv + stepMv) : maxAllowedV;
     }
     wantMv = (wantMv / 20u) * 20u;
 
@@ -874,10 +950,10 @@ static bool pollSc660xUsbPdSink(XringI2cBus *bus, const xring_sc6601a_sample_t &
             if (gPdSink.initialized) {
                 resetPdSinkState();
             } else if (gPdSink.force5vSafe && gPdSink.lastDetachMs != 0u &&
-                       static_cast<uint32_t>(battNowMs() - gPdSink.lastDetachMs) >= 10000u) {
+                       static_cast<uint32_t>(battNowMs() - gPdSink.lastDetachMs) >= 5000u) {
                 gPdSink.force5vSafe = false;
                 gPdSink.collapseCount = 0u;
-                printf("[JINGHU_PD] clean >10s unplug -> cleared safe-5V lock\n");
+                printf("[JINGHU_PD] clean >5s unplug -> cleared safe-5V lock\n");
             }
         }
         return false;
@@ -885,14 +961,15 @@ static bool pollSc660xUsbPdSink(XringI2cBus *bus, const xring_sc6601a_sample_t &
 
     const bool settledPassive = (gPdSink.pdCtx.state == XRING_PD_ST_NON_PD_PASSIVE);
     const bool mippsDone = (gPdSink.mipps.state >= XRING_MIPPS_ST_VERIFIED);
-    /* Warm-reboot recovery: if a 3.0A Rp PD charger (cc1==3 || cc2==3) dropped our first
-     * Get_Source_Cap due to pre-reboot MessageID desync, issue ONE polite USB-PD Soft_Reset
-     * (never cuts VBUS, never runs on non-PD 5V PC ports with Default/1.5A Rp!). */
+    /* Warm-reboot / multi-port charger recovery: if an Rp=3.0A or Rp=1.5A charger dropped our
+     * first Get_Source_Cap (MessageID desync or multi-port reallocation), issue ONE polite
+     * USB-PD Soft_Reset (never cuts VBUS, never runs on Default 500mA non-PD PC USB ports!). */
     const uint8_t cc1Now = static_cast<uint8_t>(cc & 0x03u);
     const uint8_t cc2Now = static_cast<uint8_t>((cc >> 2) & 0x03u);
     const bool isRp3A = (cc1Now == 3u) || (cc2Now == 3u);
-    gPdSink.rpMa = isRp3A ? 3000u : (((cc1Now == 2u) || (cc2Now == 2u)) ? 1500u : 500u);
-    if (gPdSink.initialized && settledPassive && !gPdSink.softResetTried && isRp3A) {
+    const bool isRp15A = (cc1Now == 2u) || (cc2Now == 2u);
+    gPdSink.rpMa = isRp3A ? 3000u : (isRp15A ? 1500u : 500u);
+    if (gPdSink.initialized && settledPassive && !gPdSink.softResetTried && (isRp3A || isRp15A)) {
         gPdSink.softResetTried = true;
         xring_pd_tx_frame_t srTx = {};
         gPdSink.pdCtx.tx_msg_id = 0u;
@@ -904,16 +981,24 @@ static bool pollSc660xUsbPdSink(XringI2cBus *bus, const xring_sc6601a_sample_t &
         gPdSink.pdCtx.state = XRING_PD_ST_WAIT_SRC_CAP;
         gPdSink.pdCtx.probed_get_cap = false;
         gPdSink.pdCtx.state_enter_ms = battNowMs();
-        printf("[JINGHU_PD] warm-reboot Rp3A charger had 0 PDOs -> sent polite Soft_Reset (cc=0x%02x)\n", cc);
+        printf("[JINGHU_PD] Rp%umA charger had 0 PDOs -> sent polite Soft_Reset (cc=0x%02x)\n", gPdSink.rpMa, cc);
     } else if (gPdSink.initialized && (settledPassive || (gPdSink.pdCtx.contract_active && mippsDone && gPdSink.pdCtx.state == XRING_PD_ST_CONTRACT_ACTIVE))) {
         jinghu_i2c6_unlock();
+        /* Upgrade Stage-1 Buck contract to 12V/9V Fixed PDO if currently on <=9.5V & not in 2:1 CP */
+        if (gPdSink.pdCtx.contract_active && !gPdSink.pdCtx.contract_is_pps &&
+            gPdSink.ovp14Ready && !gPdSink.force5vSafe &&
+            gCp.state != kCpActive && gCp.state != kCpPpsRamping && !gCp.vbuspIsolated &&
+            (!gPdSink.buck12vTried || gPdSink.pdCtx.contract_mv <= 5500u)) {
+            gPdSink.buck12vTried = true;
+            return requestBestBuckFixedPdo(bus, kPdStage1BuckMaxMv);
+        }
         return false;
     }
 
     if (!gPdSink.initialized) {
-        /* Clear safe-5V lock if user waited >10s between unplug and replug */
+        /* Clear safe-5V lock if user waited >5s between unplug and replug */
         if (gPdSink.force5vSafe && gPdSink.lastDetachMs != 0u &&
-            static_cast<uint32_t>(battNowMs() - gPdSink.lastDetachMs) >= 10000u) {
+            static_cast<uint32_t>(battNowMs() - gPdSink.lastDetachMs) >= 5000u) {
             gPdSink.force5vSafe = false;
             gPdSink.collapseCount = 0u;
         }
@@ -1156,18 +1241,23 @@ static void applySafeBuckChargingLocked(XringI2cBus *bus, const xring_sc6601a_sa
                           : (battPackMv >= 2500u) ? battPackMv
                           : (vbatMv >= 2500u ? vbatMv : 3800u);
 
-    /* Thermal + voltage taper guardrails (fail-closed to 500 mA if outside safe envelope) */
+    /* Thermal + voltage taper guardrails tuned for O80 4.53V/cell (9.06V pack) Si-C chemistry.
+     * Hardware SC6601A CV loop handles final cell taper; software only steps down gently near FV
+     * or high battery temp so bright-screen charging stays cleanly net-positive (fail-closed at 43C/4.51V). */
     const bool pd12vActive = (gPdSink.pdCtx.contract_active && gPdSink.reqMv >= 11500u) || (vbusMv >= 11200u);
     const bool pd9vActive = pd12vActive || (gPdSink.pdCtx.contract_active && gPdSink.reqMv >= 8500u) || (vbusMv >= 8200u);
     const bool rp3a5v = (!pd9vActive) && (gPdSink.rpMa >= 3000u);
     uint32_t wantIindpm = pd9vActive ? kSafeIindpm9vMa : (rp3a5v ? 2500u : kSafeIindpm5vMa);
     uint32_t wantIchg   = pd9vActive ? kSafeIchg9vMa   : (rp3a5v ? 3000u : kSafeIchg5vMa);
-    if (tempCentiC >= 4200 || tempCentiC < 500 || cellMv < 3000u || cellMv >= 4420u) {
+    if (tempCentiC >= 4300 || tempCentiC < 500 || cellMv < 3000u || cellMv >= 4510u) {
         wantIindpm = 500u;
         wantIchg   = 500u;
-    } else if (tempCentiC >= 3800 || cellMv >= 4280u) {
-        wantIindpm = 1200u;
-        wantIchg   = 1000u;
+    } else if (tempCentiC >= 4050 || cellMv >= 4460u) {
+        if (wantIindpm > 1800u) wantIindpm = 1800u;
+        if (wantIchg   > 1600u) wantIchg   = 1600u;
+    } else if (tempCentiC >= 3850 || cellMv >= 4410u) {
+        if (wantIindpm > 2400u) wantIindpm = 2400u;
+        if (wantIchg   > 2400u) wantIchg   = 2400u;
     }
 
     const uint8_t iindpmCode = static_cast<uint8_t>((wantIindpm - 100u) / 50u) & 0x3Fu;

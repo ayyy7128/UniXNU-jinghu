@@ -83,6 +83,10 @@ volatile uint32_t xring_mali_glb_ver        = 0u;
 volatile uint32_t xring_mali_memrepair_ok   = 0u;
 volatile uint32_t xring_mali_selftest_ok    = 0u;
 volatile uint64_t xring_mali_exec_us        = 0u;
+volatile uint64_t xring_mali_busy_us_total  = 0ULL;
+volatile uint64_t xring_mali_inflight_start_us = 0ULL;
+volatile uint32_t xring_mali_inflight_count = 0u;
+volatile uint64_t xring_mali_pwroff_updates = 0ULL;
 extern void jinghu_dvfs_activity_kick(void) __attribute__((weak_import));
 volatile uint32_t xring_mali_submits        = 0u;
 volatile uint32_t xring_mali_faults         = 0u;
@@ -1027,6 +1031,7 @@ struct MaliSubqueueState {
     uint64_t ringGpuVa = 0;
     uint64_t insertOff = 0;
     uint64_t lastSubmittedFence = 0;
+    uint64_t lastSubmitUs = 0;
     uint64_t lastStreamAddr = 0;
     uint32_t lastStreamSize = 0;
     IOMemoryDescriptor *lastStreamDesc = nullptr;
@@ -1171,6 +1176,8 @@ class XringMaliCsf : public IOService {
     uint64_t nextClientId_ = 1;
     uint64_t nextGroupId_ = 1;
     uint64_t nextQueueId_ = 1;
+    uint32_t curPwroffActive_ = 1u;
+    uint64_t lastPwroffUpdateUs_ = 0ULL;
 
     /* Hardware IRQ & GPU_XCTRL TPC QoS state (GIC SPI 438/439/440 -> INTID 470/471/472) */
     IOSimpleLock *irqLock_ = nullptr;
@@ -1247,6 +1254,7 @@ public:
 
     void launchLiveHwBringup();
     void prepareReboot();
+    void setPwroffActive(bool active);
     bool isShuttingDown() const { return shuttingDown_; }
     uint64_t allocClientId();
     uint64_t allocGroupId();
@@ -2034,9 +2042,10 @@ bool XringMaliCsf::runGlbInitAndPingLocked(uint64_t *pingUsOut)
     glbIn[MALI_GLB_IN_ALLOC_EN_HI / 4u]      = static_cast<uint32_t>(devInfo_.shader_present >> 32);
     /* Keep MCU-controlled shader core power management (GLB_PWROFF_TIMER=0 switches MCU to
      * host-controlled power mode firmware_hctl_core_pwr and causes MCU_STATUS=FATAL on draw!).
-     * With default HYSTERESIS_VAL_UNIT_SHIFT=10 at 38.4MHz CNTFRQ: 0x64 * 1024 / 38.4MHz = 2.67ms.
+     * Start in active 10ms mode (0x177); PM V10 dynamically lowers to 800us (0x1E) when idle!
      * DEFAULT_PROGRESS_TIMEOUT_CYCLES = 2,500,000,000 / 1024 = 0x002540BE (~5s @ 500MHz). */
-    glbIn[MALI_GLB_IN_PWROFF_TIMER / 4u]     = 0x00000064u;
+    glbIn[MALI_GLB_IN_PWROFF_TIMER / 4u]     = 0x00000177u;
+    curPwroffActive_ = 1u;
     glbIn[MALI_GLB_IN_PROGRESS_TIMER / 4u]   = 0x002540BEu;
     glbIn[MALI_GLB_IN_ACK_IRQ_MASK / 4u]     = 0xFFFFFFFFu;
     uint32_t gNext = xring_mali_glb_toggle_req(gReq, gAck, cfgMask);
@@ -3777,6 +3786,7 @@ IOReturn XringMaliCsf::submitGroup(uint64_t clientId, uint64_t pgdPa, MaliClient
     dmbOsh();
 
     uint32_t dbNr = csgSubqueueDoorbell(grp->hwCsgSlot, req->subqueue_idx);
+    sq.lastSubmitUs = nowUs();
     maliGpu_.wr32(MALI_REG_DOORBELL(dbNr), 1u);
     IOLockUnlock(lock_);
     if (oldStreamDesc) oldStreamDesc->release();
@@ -4217,15 +4227,50 @@ IOReturn XringMaliCsf::waitGroup(MaliClientGroup *grp, uint32_t subqIdx, uint64_
 {
     if (!grp || !grp->active || subqIdx >= grp->subqueueCount || !rep) return kIOReturnBadArgument;
 
+    MaliSubqueueState &sq = grp->subq[subqIdx];
     uint64_t completed = grp->readCompletedFence(subqIdx);
     if (completed >= fence) {
+        uint64_t subUs = __atomic_exchange_n(&sq.lastSubmitUs, 0ULL, __ATOMIC_ACQ_REL);
+        if (subUs != 0ULL && __atomic_load_n(&xring_mali_inflight_count, __ATOMIC_ACQUIRE) == 0u) {
+            /* Fence already completed before waitGroup() was even entered: GPU work finished
+             * well before the CPU checked, so cap credit to <=250us (never charge CPU think-time!). */
+            uint64_t now = nowUs();
+            uint64_t dt = (now > subUs) ? (now - subUs) : 50ULL;
+            if (dt > 250ULL) dt = 250ULL;
+            __atomic_fetch_add(&xring_mali_busy_us_total, dt, __ATOMIC_RELAXED);
+        }
         rep->completed_fence = completed;
         rep->group_state = grp->groupState;
         rep->reserved = 0u;
         return (grp->groupState & XRING_MALI_GROUP_STATE_FATAL_FAULT) ? kIOReturnIOError : kIOReturnSuccess;
     }
 
+    /* Union wall-clock GPU busy interval tracker:
+     * Only accumulate (end - unionStart) when inflight_count drops 1 -> 0 so concurrent waiters
+     * (e.g. WindowServer + Edge + Kettu) NEVER double/triple-count overlapping wall time! */
+    struct MaliBusyScope {
+        MaliSubqueueState *sqp;
+        MaliBusyScope(uint64_t s, MaliSubqueueState *q) : sqp(q) {
+            if (__atomic_fetch_add(&xring_mali_inflight_count, 1u, __ATOMIC_ACQ_REL) == 0u) {
+                __atomic_store_n(&xring_mali_inflight_start_us, s, __ATOMIC_RELEASE);
+            }
+        }
+        ~MaliBusyScope() {
+            if (sqp) __atomic_store_n(&sqp->lastSubmitUs, 0ULL, __ATOMIC_RELEASE);
+            if (__atomic_sub_fetch(&xring_mali_inflight_count, 1u, __ATOMIC_ACQ_REL) == 0u) {
+                uint64_t uStart = __atomic_exchange_n(&xring_mali_inflight_start_us, 0ULL, __ATOMIC_ACQ_REL);
+                if (uStart != 0ULL) {
+                    uint64_t now = nowUs();
+                    uint64_t dt = (now > uStart) ? (now - uStart) : 1ULL;
+                    if (dt > 2000000ULL) dt = 2000000ULL;
+                    __atomic_fetch_add(&xring_mali_busy_us_total, dt, __ATOMIC_RELAXED);
+                }
+            }
+        }
+    };
+
     uint64_t startUs = nowUs();
+    MaliBusyScope busyScope(startUs, &sq);
     uint64_t timeoutUs = timeoutNs / 1000ULL;
     uint32_t polls = 0u;
 
@@ -6106,6 +6151,57 @@ extern "C" void xring_mali_csf_start(IOService *nub)
     }
     gMaliService = svc;
     svc->launchLiveHwBringup();
+}
+
+void XringMaliCsf::setPwroffActive(bool active)
+{
+    const uint32_t want = active ? 1u : 0u;
+    if (__atomic_load_n(&curPwroffActive_, __ATOMIC_ACQUIRE) == want) return;
+    if (!lock_ || shuttingDown_ || !hwLive_ || !hwReady_ || !sharedCpu_) return;
+
+    const uint64_t now = nowUs();
+    if (lastPwroffUpdateUs_ != 0ULL && (now - lastPwroffUpdateUs_) < 50000ULL) return;
+
+    IOLockLock(lock_);
+    if (!shuttingDown_ && hwLive_ && hwReady_ && sharedCpu_ &&
+        __atomic_load_n(&curPwroffActive_, __ATOMIC_ACQUIRE) != want) {
+        volatile uint32_t *glbIn  = reinterpret_cast<volatile uint32_t *>(sharedCpu_ + glbInfo_.input_offset);
+        volatile uint32_t *glbOut = reinterpret_cast<volatile uint32_t *>(sharedCpu_ + glbInfo_.output_offset);
+        dmbOsh();
+        const uint32_t gAck = glbOut[MALI_GLB_OUT_ACK / 4u];
+        const uint32_t gReq = glbIn[MALI_GLB_IN_REQ / 4u];
+        if (((gReq ^ gAck) & MALI_GLB_REQ_CFG_PWROFF_TIMER) == 0u) {
+            /* 0x177 (~10 ms) keeps shaders warm during UI/3D; 0x1E (~800 us) auto-powers off when idle! */
+            glbIn[MALI_GLB_IN_PWROFF_TIMER / 4u] = active ? 0x00000177u : 0x0000001Eu;
+            glbIn[MALI_GLB_IN_REQ / 4u] = xring_mali_glb_toggle_req(gReq, gAck, MALI_GLB_REQ_CFG_PWROFF_TIMER);
+            dmbOsh();
+            maliGpu_.wr32(MALI_REG_DOORBELL(0), 1u);
+            __atomic_store_n(&curPwroffActive_, want, __ATOMIC_RELEASE);
+            lastPwroffUpdateUs_ = now;
+            __atomic_fetch_add(&xring_mali_pwroff_updates, 1ULL, __ATOMIC_RELAXED);
+        }
+    }
+    IOLockUnlock(lock_);
+}
+
+extern "C" uint64_t xring_mali_inflight_elapsed_us(void)
+{
+    if (__atomic_load_n(&xring_mali_inflight_count, __ATOMIC_ACQUIRE) == 0u) {
+        return 0ULL;
+    }
+    const uint64_t start = __atomic_load_n(&xring_mali_inflight_start_us, __ATOMIC_ACQUIRE);
+    if (start == 0ULL) return 0ULL;
+    const uint64_t cur = nowUs();
+    if (cur <= start) return 0ULL;
+    const uint64_t diff = cur - start;
+    return (diff > 2000000ULL) ? 2000000ULL : diff;
+}
+
+extern "C" void xring_mali_set_pwroff_active(bool active)
+{
+    if (gMaliService != nullptr) {
+        gMaliService->setPwroffActive(active);
+    }
 }
 
 extern "C" void xring_mali_csf_prepare_reboot(void)
