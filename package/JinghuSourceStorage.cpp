@@ -57,6 +57,9 @@ uint32_t jinghu_backlight_is_display_blank(void) __attribute__((weak_import));
 volatile uint64_t jinghu_dpu_tbu_flips = 0ULL;
 volatile uint64_t jinghu_dpu_tbu_hits = 0ULL;
 volatile uint64_t jinghu_dpu_tbu_misses = 0ULL;
+volatile uint64_t jinghu_dpu_tbu_skips = 0ULL;
+volatile uint64_t jinghu_dpu_tbu_coalesced = 0ULL;
+volatile uint64_t jinghu_dpu_vsync_guards = 0ULL;
 volatile uint32_t jinghu_dpu_tbu_faults = 0u;
 volatile uint32_t jinghu_dpu_tbu_fault_dbg = 0u;
 volatile uint32_t jinghu_dpu_tbu_fault_st = 0u;
@@ -238,16 +241,26 @@ static bool gDpuHwIsTbu = false;
 static uint32_t gDpuReqSeq = 0u;
 static uint32_t gDpuDoneSeq = 0u;
 
-/* Hardware DPU ONL0 IRQ (GIC SPI 236 -> INTID 268) state */
+/* Hardware DPU ONL0 IRQ (GIC SPI 236 -> INTID 268) & V21 EOF VSYNC guard-band state */
 static volatile bool gDpuIrqActive = false;
 static volatile uint32_t gDpuIrqStatus = 0u;
 static volatile uint32_t gDpuIrqFrameHits = 0u;
 static uint32_t gDpuIrqEvent = 0u;
+static uint64_t gDpuTicksPerUs = 24ULL;
+static volatile uint64_t gDpuEofCount = 0ULL;
+static volatile uint64_t gDpuLastEofTicks = 0ULL;
+static volatile uint64_t gDpuEofPeriodTicks = 0ULL;
+constexpr uint32_t kDpuV21GuardUs   = 15u;
+constexpr uint32_t kDpuV21PostUs    = 25u;
+constexpr uint32_t kDpuV21MaxWaitUs = 60u;
 
-/* 4-slot RCH9 TBU Zero-Copy scanout state (ViolinDpuTbuCoreV2) */
+/* 4-slot RCH9 TBU Zero-Copy scanout state (ViolinDpuTbuCoreV2 + V21 recommit skip) */
 static bool gTbuEnabled = true;
+static bool gTbuRcSkipEnabled = true;
 static bool gTbuReady = false;
 static volatile bool gTbuFaultTripped = false;
+static volatile int gDpuLastLatchedTbuSlot = -1;
+static volatile uint64_t gDpuLastLatchedMaliSeq = 0ULL;
 static IOMemoryDescriptor *gTbuTableDesc = nullptr;
 static IOMemoryMap *gTbuTableMap = nullptr;
 static uint64_t gTbuTablePa[VIOLIN_DPU_TBU_SLOTS] = {};
@@ -276,6 +289,13 @@ static inline void dpuWrite32(vm_offset_t base, uint32_t off, uint32_t val)
     __asm__ volatile("dsb st" ::: "memory");
 }
 
+static inline uint64_t dpuReadCntpct()
+{
+    uint64_t v = 0ULL;
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(v));
+    return v;
+}
+
 static void dpuOnl0Isr(void *)
 {
     if (!gDpuIrqLock || !gDpuBaseVa) return;
@@ -288,6 +308,21 @@ static void dpuOnl0Isr(void *)
     const uint32_t clr = st & (kDpuFrameMask | VIOLIN_DPU_ONL0_VSYNC_BIT);
     if (clr != 0u) {
         dpuWrite32(gDpuBaseVa, kDpuIntrOff + 0x24u, clr);
+    }
+    if ((st & kDpuFrameEof) != 0u) {
+        const uint64_t nowTicks = dpuReadCntpct();
+        const uint64_t prevTicks = gDpuLastEofTicks;
+        if (prevTicks != 0ULL && nowTicks > prevTicks) {
+            const uint64_t dt = nowTicks - prevTicks;
+            const uint64_t minPer = 6500ULL * gDpuTicksPerUs;  /* > ~153 Hz cap */
+            const uint64_t maxPer = 19000ULL * gDpuTicksPerUs; /* < ~52 Hz floor (covers 60/90/120 Hz) */
+            if (dt >= minPer && dt <= maxPer) {
+                const uint64_t cur = gDpuEofPeriodTicks;
+                gDpuEofPeriodTicks = (cur == 0ULL) ? dt : ((cur * 3ULL + dt) >> 2);
+                gDpuEofCount = gDpuEofCount + 1ULL;
+            }
+        }
+        gDpuLastEofTicks = nowTicks;
     }
     gDpuIrqStatus |= (st & kDpuFrameMask);
     gDpuIrqFrameHits++;
@@ -325,9 +360,17 @@ static void dpuTbuReleaseAllSlotsLocked()
 
 static void dpuTbuInit(vm_offset_t dpu)
 {
+    uint64_t cntfrq = 0ULL;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(cntfrq));
+    if (cntfrq >= 1000000ULL) {
+        gDpuTicksPerUs = cntfrq / 1000000ULL;
+    }
     uint32_t zcArg = 1u;
     (void)PE_parse_boot_argn("jinghu-dpu-zc", &zcArg, sizeof(zcArg));
     gTbuEnabled = (zcArg != 0u);
+    uint32_t rcSkipArg = 1u;
+    (void)PE_parse_boot_argn("jinghu-tbu-rc-skip", &rcSkipArg, sizeof(rcSkipArg));
+    gTbuRcSkipEnabled = (rcSkipArg != 0u);
     violin_dpu_tbu_cache_init(&gTbuCache);
     if (!gTbuEnabled) {
         printf("[JINGHU_DPU_TBU] disabled by jinghu-dpu-zc=0\n");
@@ -451,6 +494,8 @@ static void xringDpuRefreshThread(void *, wait_result_t)
             if (timedOut && gDpuReqSeq == gDpuDoneSeq &&
                 &jinghu_backlight_is_display_blank != nullptr &&
                 jinghu_backlight_is_display_blank() != 0u) {
+                __atomic_store_n(&gDpuLastLatchedTbuSlot, -1, __ATOMIC_RELEASE);
+                __atomic_store_n(&gDpuLastLatchedMaliSeq, 0ULL, __ATOMIC_RELEASE);
                 IOLockUnlock(gDpuLock);
                 continue; /* Screen is blanked/sleeping: skip redundant DPU hardware refresh */
             }
@@ -469,6 +514,7 @@ static void xringDpuRefreshThread(void *, wait_result_t)
 
         /* Async pipelined Mali GPU fence wait + 4-slot TBU lookup/fill off ws_main_thread! */
         bool scanoutHeld = false;
+        uint64_t commitMaliSeq = 0ULL;
         if (reqIsTbu && pendingMem != nullptr) {
             bool maliReady = true;
             if (&xring_mali_scanout_read_begin != nullptr &&
@@ -479,6 +525,7 @@ static void xringDpuRefreshThread(void *, wait_result_t)
                 scanoutHeld = true;
             }
             const uint64_t maliSeq = (&xring_mali_scanout_last_seq != nullptr) ? xring_mali_scanout_last_seq() : 1ULL;
+            commitMaliSeq = maliSeq;
             if (!maliReady || maliSeq == 0ULL) {
                 if (scanoutHeld) { xring_mali_scanout_read_end(); scanoutHeld = false; }
                 pendingMem->release();
@@ -492,6 +539,26 @@ static void xringDpuRefreshThread(void *, wait_result_t)
                     IOLockUnlock(gDpuLock);
                 }
                 continue;
+            }
+            /* V21 Stale-Frame Coalescing: if WindowServer already queued a newer frame while
+             * waiting on Mali GPU completion, skip committing this superseded frame immediately
+             * so the refresh thread jumps straight to the newest frame (zero queuing lag!). */
+            if (gDpuLock) {
+                IOLockLock(gDpuLock);
+                const bool superseded = (gDpuReqSeq != targetSeq);
+                if (superseded) {
+                    gDpuInFlight = false;
+                    gDpuDoneSeq = targetSeq;
+                    IOLockWakeup(gDpuLock, &gDpuInFlight, false);
+                }
+                IOLockUnlock(gDpuLock);
+                if (superseded) {
+                    if (scanoutHeld) { xring_mali_scanout_read_end(); scanoutHeld = false; }
+                    pendingMem->release();
+                    pendingMem = nullptr;
+                    __atomic_add_fetch(&jinghu_dpu_tbu_coalesced, 1ULL, __ATOMIC_RELAXED);
+                    continue;
+                }
             }
             int slot = -1;
             bool hit = false;
@@ -544,6 +611,30 @@ static void xringDpuRefreshThread(void *, wait_result_t)
                 }
             }
             if (slotOk && slot >= 0) {
+                /* V21 Identical-Frame TBU Recommit Skip (0 us, 0 DPU MMIO):
+                 * When DPU RCH9 is already displaying the exact same (slot, maliSeq) GPU frame
+                 * and display was not blanked/FastFB-switched, release Mali scanout reader early
+                 * and skip redundant OLED CMD-mode refresh! */
+                const bool blankNow = (&jinghu_backlight_is_display_blank != nullptr) &&
+                                      (jinghu_backlight_is_display_blank() != 0u);
+                const int lastSlot = __atomic_load_n(&gDpuLastLatchedTbuSlot, __ATOMIC_ACQUIRE);
+                const uint64_t lastSeq = __atomic_load_n(&gDpuLastLatchedMaliSeq, __ATOMIC_ACQUIRE);
+                if (gTbuRcSkipEnabled && gDpuHwIsTbu && !blankNow &&
+                    !__atomic_load_n(&gTbuFaultTripped, __ATOMIC_ACQUIRE) &&
+                    slot == lastSlot && maliSeq == lastSeq && maliSeq != 0ULL) {
+                    if (scanoutHeld) { xring_mali_scanout_read_end(); scanoutHeld = false; }
+                    pendingMem->release();
+                    pendingMem = nullptr;
+                    __atomic_add_fetch(&jinghu_dpu_tbu_skips, 1ULL, __ATOMIC_RELAXED);
+                    if (gDpuLock) {
+                        IOLockLock(gDpuLock);
+                        gDpuInFlight = false;
+                        gDpuDoneSeq = targetSeq;
+                        IOLockWakeup(gDpuLock, &gDpuInFlight, false);
+                        IOLockUnlock(gDpuLock);
+                    }
+                    continue;
+                }
                 violin_dpu_tbu_cache_set_pending(&gTbuCache, slot);
                 reqSlot = slot;
                 reqIova = gTbuCache.slots[slot].iova;
@@ -584,6 +675,8 @@ static void xringDpuRefreshThread(void *, wait_result_t)
             dpuWrite32(dpu, VIOLIN_DPU_REG_RCH9_BASE0_LOW, static_cast<uint32_t>(gBootFbPa & 0xFFFFFFFFULL));
             dpuWrite32(dpu, VIOLIN_DPU_REG_RCH9_BASE0_HIGH, static_cast<uint32_t>(gBootFbPa >> 32));
             gDpuHwIsTbu = false;
+            __atomic_store_n(&gDpuLastLatchedTbuSlot, -1, __ATOMIC_RELEASE);
+            __atomic_store_n(&gDpuLastLatchedMaliSeq, 0ULL, __ATOMIC_RELEASE);
         }
 
         __asm__ volatile("dsb sy" ::: "memory");
@@ -591,6 +684,33 @@ static void xringDpuRefreshThread(void *, wait_result_t)
         uint32_t status = 0u;
         const bool irqOn = (gDpuIrqLock != nullptr) && __atomic_load_n(&gDpuIrqActive, __ATOMIC_ACQUIRE);
         if (irqOn) {
+            /* V21 Ultra-Tight 15 us Pre-VSYNC Guard Band (post=25 us, max=60 us):
+             * Avoids committing shadow-register latch right across the hardware TE/VSYNC edge. */
+            uint32_t guardWaitUs = 0u;
+            {
+                IOInterruptState ig = IOSimpleLockLockDisableInterrupt(gDpuIrqLock);
+                const uint64_t per = gDpuEofPeriodTicks;
+                const uint64_t last = gDpuLastEofTicks;
+                const uint64_t cnt = gDpuEofCount;
+                IOSimpleLockUnlockEnableInterrupt(gDpuIrqLock, ig);
+                if (cnt >= 3ULL && per > 0ULL && gDpuTicksPerUs > 0ULL) {
+                    const uint64_t nowTicks = dpuReadCntpct();
+                    if (nowTicks >= last && (nowTicks - last) <= (per * 4ULL)) {
+                        const uint64_t phase = (nowTicks - last) % per;
+                        const uint64_t remUs = (per - phase) / gDpuTicksPerUs;
+                        if (remUs <= kDpuV21GuardUs) {
+                            uint64_t w = remUs + kDpuV21PostUs;
+                            if (w > kDpuV21MaxWaitUs) w = kDpuV21MaxWaitUs;
+                            guardWaitUs = static_cast<uint32_t>(w);
+                        }
+                    }
+                }
+            }
+            if (guardWaitUs > 0u) {
+                IODelay(guardWaitUs);
+                __atomic_add_fetch(&jinghu_dpu_vsync_guards, 1ULL, __ATOMIC_RELAXED);
+            }
+
             IOInterruptState istate = IOSimpleLockLockDisableInterrupt(gDpuIrqLock);
             gDpuIrqStatus = 0u;
             gDpuIrqFrameHits = 0u;
@@ -693,6 +813,8 @@ static void xringDpuRefreshThread(void *, wait_result_t)
                 dpuWrite32(dpu, kDpuScene0CtlOff + 4u, dpuRead32(dpu, kDpuScene0CtlOff + 4u) | 1u);
                 dpuWrite32(dpu, kDpuScene0CtlOff + 8u, dpuRead32(dpu, kDpuScene0CtlOff + 8u) | 1u);
                 gDpuHwIsTbu = false;
+                __atomic_store_n(&gDpuLastLatchedTbuSlot, -1, __ATOMIC_RELEASE);
+                __atomic_store_n(&gDpuLastLatchedMaliSeq, 0ULL, __ATOMIC_RELEASE);
                 if (gDpuLock) {
                     IOLockLock(gDpuLock);
                     gDpuReqIsTbu = false;
@@ -700,10 +822,14 @@ static void xringDpuRefreshThread(void *, wait_result_t)
                     IOLockUnlock(gDpuLock);
                 }
             } else {
+                if (ok && reqSlot >= 0 && commitMaliSeq != 0ULL) {
+                    __atomic_store_n(&gDpuLastLatchedTbuSlot, reqSlot, __ATOMIC_RELEASE);
+                    __atomic_store_n(&gDpuLastLatchedMaliSeq, commitMaliSeq, __ATOMIC_RELEASE);
+                }
                 uint64_t f = __atomic_add_fetch(&jinghu_dpu_tbu_flips, 1ULL, __ATOMIC_RELAXED);
                 if (f == 1ULL) {
-                    printf("[JINGHU_DPU_TBU] FIRST ZERO-COPY RCH9 TBU FRAME LATCHED OK! (slot=%d iova=0x%x)\n",
-                           reqSlot, reqIova);
+                    printf("[JINGHU_DPU_TBU] FIRST ZERO-COPY RCH9 TBU FRAME LATCHED OK! (slot=%d iova=0x%x rc_skip=%u)\n",
+                           reqSlot, reqIova, gTbuRcSkipEnabled ? 1u : 0u);
                 }
             }
         }
@@ -960,6 +1086,12 @@ static void startDataDisk(IOService *provider)
 
 } // namespace
 
+extern "C" void jinghu_dpu_invalidate_latch(void)
+{
+    __atomic_store_n(&gDpuLastLatchedTbuSlot, -1, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDpuLastLatchedMaliSeq, 0ULL, __ATOMIC_RELEASE);
+}
+
 extern "C" int jinghu_dpu_tbu_flip(IOMemoryDescriptor *mem, uint32_t width,
                                    uint32_t height, uint64_t stride)
 {
@@ -1025,6 +1157,8 @@ extern "C" void jinghu_dpu_copy_end(void)
     IOLockLock(gDpuLock);
     gDpuCopying = false;
     gDpuReqIsTbu = false;
+    __atomic_store_n(&gDpuLastLatchedTbuSlot, -1, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDpuLastLatchedMaliSeq, 0ULL, __ATOMIC_RELEASE);
     violin_dpu_tbu_cache_set_pending_fastfb(&gTbuCache);
     ++gDpuReqSeq;
     IOLockWakeup(gDpuLock, &gDpuReqSeq, true);

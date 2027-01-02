@@ -27,6 +27,320 @@ private func isConsoleLocked() -> Bool {
     return (prop as? Bool) == true
 }
 
+// MARK: - Smart Floating Virtual Keyboard Auto-Hider (Pogo + USB/Bluetooth Keyboards)
+
+private final class VirtualKeyboardController {
+    private typealias UAGetFn = @convention(c) () -> Bool
+    private typealias UASetFn = @convention(c) (Bool) -> Void
+
+    private let uaHandle: UnsafeMutableRawPointer?
+    private let uaIsEnabledFn: UAGetFn?
+    private let uaSetEnabledFn: UASetFn?
+
+    private let prefKey = "AutoHideVirtualKeyboard"
+    private var initialized = false
+    private var lastHasPhysical = false
+    private var autoHiddenByUs = false
+
+    private(set) var pogoAttached = false
+    private(set) var externalKeyboardNames: [String] = []
+
+    var autoHideEnabled: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: prefKey) == nil { return true }
+            return UserDefaults.standard.bool(forKey: prefKey)
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: prefKey)
+            if !newValue {
+                autoHiddenByUs = false
+            } else {
+                initialized = false
+            }
+        }
+    }
+
+    init() {
+        let h = dlopen("/System/Library/PrivateFrameworks/UniversalAccess.framework/UniversalAccess", RTLD_LAZY)
+        uaHandle = h
+        if let h = h {
+            uaIsEnabledFn = dlsym(h, "UAVirtualKeyboardIsEnabled").map { unsafeBitCast($0, to: UAGetFn.self) }
+            uaSetEnabledFn = dlsym(h, "UAVirtualKeyboardSetEnabled").map { unsafeBitCast($0, to: UASetFn.self) }
+        } else {
+            uaIsEnabledFn = nil
+            uaSetEnabledFn = nil
+        }
+    }
+
+    func isVirtualKeyboardEnabled() -> Bool {
+        return uaIsEnabledFn?() ?? false
+    }
+
+    func setVirtualKeyboardEnabled(_ enabled: Bool) {
+        uaSetEnabledFn?(enabled)
+    }
+
+    func toggleManual() {
+        let next = !isVirtualKeyboardEnabled()
+        autoHiddenByUs = false
+        setVirtualKeyboardEnabled(next)
+    }
+
+    func detectPhysicalKeyboards() -> (pogo: Bool, external: [String]) {
+        // 1. Authoritative Pogo Magnetic Keyboard attach status from JinghuPogo.cpp sysctl (att=1)
+        let pogoRaw = readSysctlString("kern.jinghu_pogo_status") ?? ""
+        let pogo = pogoRaw.contains("att=1")
+
+        // 2. Real external USB / Bluetooth HID keyboards (strictly exclude Virtual / Offline probe / WN8030 placeholder)
+        var names: [String] = []
+        var seen = Set<String>()
+        if let matching = IOServiceMatching("IOHIDDevice") {
+            var iter: io_iterator_t = 0
+            if IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iter) == KERN_SUCCESS {
+                defer { IOObjectRelease(iter) }
+                while true {
+                    let obj = IOIteratorNext(iter)
+                    if obj == 0 { break }
+                    defer { IOObjectRelease(obj) }
+                    var propsRef: Unmanaged<CFMutableDictionary>?
+                    guard IORegistryEntryCreateCFProperties(obj, &propsRef, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+                          let props = propsRef?.takeRetainedValue() as? [String: Any] else { continue }
+
+                    let transport = (props["Transport"] as? String) ?? ""
+                    let transportLow = transport.lowercased()
+                    let isUsbOrBt = (transportLow == "usb") || transportLow.contains("bluetooth")
+                    if !isUsbOrBt { continue }
+
+                    if (props["Built-In"] as? Bool) == true { continue }
+
+                    let product = (props["Product"] as? String) ?? "外接键盘"
+                    let prodLow = product.lowercased()
+                    if prodLow.contains("offline hid") || prodLow.contains("virtual") ||
+                       prodLow.contains("focus pen") || prodLow.contains("wn8030") {
+                        continue
+                    }
+
+                    let page = (props["PrimaryUsagePage"] as? Int) ?? 0
+                    let usage = (props["PrimaryUsage"] as? Int) ?? 0
+                    var isKeyboard = (page == 1 && usage == 6)
+                    if !isKeyboard, let pairs = props["DeviceUsagePairs"] as? [[String: Any]] {
+                        for pair in pairs {
+                            if (pair["DeviceUsagePage"] as? Int) == 1 && (pair["DeviceUsage"] as? Int) == 6 {
+                                isKeyboard = true
+                                break
+                            }
+                        }
+                    }
+                    if isKeyboard && !seen.contains(product) {
+                        seen.insert(product)
+                        names.append(product)
+                    }
+                }
+            }
+        }
+        return (pogo, names)
+    }
+
+    func sync() {
+        let det = detectPhysicalKeyboards()
+        pogoAttached = det.pogo
+        externalKeyboardNames = det.external
+        let hasPhysical = det.pogo || !det.external.isEmpty
+
+        // Never interfere with lockscreen virtual keyboard while console is locked
+        if isConsoleLocked() { return }
+
+        guard autoHideEnabled else {
+            lastHasPhysical = hasPhysical
+            initialized = true
+            return
+        }
+
+        if !initialized || hasPhysical != lastHasPhysical {
+            if hasPhysical {
+                if isVirtualKeyboardEnabled() {
+                    autoHiddenByUs = true
+                    setVirtualKeyboardEnabled(false)
+                }
+            } else if initialized && autoHiddenByUs {
+                setVirtualKeyboardEnabled(true)
+                autoHiddenByUs = false
+            }
+            initialized = true
+            lastHasPhysical = hasPhysical
+        }
+    }
+
+    var summaryText: String {
+        if pogoAttached && !externalKeyboardNames.isEmpty {
+            return "Pogo 磁吸键盘 + \(externalKeyboardNames.joined(separator: ", "))"
+        } else if pogoAttached {
+            return "小米 Pogo 磁吸键盘已连接"
+        } else if !externalKeyboardNames.isEmpty {
+            return "外接键盘：\(externalKeyboardNames.joined(separator: ", "))"
+        } else {
+            return "未连接物理键盘（平板触控模式）"
+        }
+    }
+}
+
+// MARK: - In-App APFS Storage Expansion (SHNGDATA v2 200G+ Support)
+
+private struct StorageExpansionInfo {
+    var mountPoint: String = "/System/Volumes/Data"
+    var containerDisk: String = ""
+    var physStore: String = ""
+    var physWhole: String = ""
+    var currentTotalBytes: UInt64 = 0
+    var availBytes: UInt64 = 0
+    var wholeDiskBytes: UInt64 = 0
+
+    var expandableBytes: UInt64 {
+        let tolerance: UInt64 = 536_870_912 // 512 MiB GPT/alignment slack
+        guard wholeDiskBytes > currentTotalBytes + tolerance else { return 0 }
+        return wholeDiskBytes - currentTotalBytes
+    }
+
+    var canExpand: Bool { expandableBytes > 0 && !containerDisk.isEmpty }
+    var currentGiB: Double { Double(currentTotalBytes) / 1_073_741_824.0 }
+    var availGiB: Double { Double(availBytes) / 1_073_741_824.0 }
+    var wholeGiB: Double { Double(wholeDiskBytes) / 1_073_741_824.0 }
+    var expandableGiB: Double { Double(expandableBytes) / 1_073_741_824.0 }
+}
+
+private final class StorageExpansionManager {
+    private static func runCapture(_ path: String, args: [String]) -> (Int32, String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: path)
+        p.arguments = args
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        do {
+            try p.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            return (p.terminationStatus, String(data: data, encoding: .utf8) ?? "")
+        } catch {
+            return (-1, "")
+        }
+    }
+
+    private static func extractRegex(_ text: String, pattern: String) -> String? {
+        guard let re = try? NSRegularExpression(pattern: pattern, options: [.anchorsMatchLines]),
+              let m = re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              m.numberOfRanges >= 2,
+              let r = Range(m.range(at: 1), in: text) else { return nil }
+        return String(text[r]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func probe() -> StorageExpansionInfo {
+        var info = StorageExpansionInfo()
+        let mount = FileManager.default.fileExists(atPath: "/System/Volumes/Data") ? "/System/Volumes/Data" : "/"
+        info.mountPoint = mount
+
+        // Live statfs capacity (never fooled by synthesized Disk Size!)
+        var st = statfs()
+        var dfBytes: UInt64 = 0
+        if statfs(mount, &st) == 0 {
+            dfBytes = UInt64(st.f_blocks) * UInt64(st.f_bsize)
+            info.availBytes = UInt64(st.f_bavail) * UInt64(st.f_bsize)
+        }
+
+        let (_, infoData) = runCapture("/usr/sbin/diskutil", args: ["info", mount])
+        let container = extractRegex(infoData, pattern: #"Part of Whole:\s*(\S+)"#) ?? ""
+        info.containerDisk = container
+        if container.isEmpty {
+            info.currentTotalBytes = dfBytes
+            return info
+        }
+
+        let (_, apfsList) = runCapture("/usr/sbin/diskutil", args: ["apfs", "list", container])
+        let physStore = extractRegex(apfsList, pattern: #"APFS Physical Store Disk:\s*(\S+)"#)
+            ?? extractRegex(infoData, pattern: #"APFS Physical Store:\s*(\S+)"#)
+            ?? ""
+        info.physStore = physStore
+
+        var physWhole = ""
+        if !physStore.isEmpty {
+            let (_, psInfo) = runCapture("/usr/sbin/diskutil", args: ["info", physStore])
+            physWhole = extractRegex(psInfo, pattern: #"Part of Whole:\s*(\S+)"#) ?? physStore
+        }
+        info.physWhole = physWhole
+
+        let volContBytes = extractRegex(infoData, pattern: #"Container Total Space:.*?\((\d+)\s+Bytes\)"#).flatMap(UInt64.init) ?? 0
+        let apfsCeilBytes = extractRegex(apfsList, pattern: #"Capacity Ceiling\):\s*(\d+)\s+B\b"#).flatMap(UInt64.init) ?? 0
+
+        // Take minimum positive capacity among statfs, Container Total Space, and Capacity Ceiling
+        var minCont: UInt64 = 0
+        for cand in [dfBytes, volContBytes, apfsCeilBytes] where cand > 0 {
+            if minCont == 0 || cand < minCont { minCont = cand }
+        }
+        info.currentTotalBytes = minCont
+
+        if !physWhole.isEmpty {
+            let (_, wholeInfo) = runCapture("/usr/sbin/diskutil", args: ["info", physWhole])
+            info.wholeDiskBytes = extractRegex(wholeInfo, pattern: #"(?:Disk Size|Total Size):.*?\((\d+)\s+Bytes\)"#).flatMap(UInt64.init) ?? 0
+        }
+        return info
+    }
+
+    static func expandElevated(info: StorageExpansionInfo, completion: @escaping (Result<StorageExpansionInfo, Error>) -> Void) {
+        let container = info.containerDisk
+        let physStore = info.physStore
+        let beforeBytes = info.currentTotalBytes
+        let wholeBytes = info.wholeDiskBytes
+        guard !container.isEmpty else {
+            completion(.failure(NSError(domain: "JinghuStorage", code: 1, userInfo: [NSLocalizedDescriptionKey: "未识别到 APFS 容器盘符"])))
+            return
+        }
+
+        // Mirrors verified expand_macos_storage.sh (v1.0.10 hotfix): resize container, fallback to Physical Store if df did not grow
+        var shellLines: [String] = [
+            "set -u",
+            "RESIZE_OK=0",
+            "/usr/sbin/diskutil apfs resizeContainer \(shellSingleQuote(container)) 0 && RESIZE_OK=1 || true",
+            "AFTER_DF=$(df -k \(shellSingleQuote(info.mountPoint)) | awk 'NR==2{printf \"%.0f\", $2*1024.0}')",
+        ]
+        if !physStore.isEmpty && physStore != container {
+            shellLines.append(
+                "if [ \"$RESIZE_OK\" = \"0\" ] || [ \"${AFTER_DF:-0}\" -le \(beforeBytes) ] && [ $(( \(wholeBytes) - ${AFTER_DF:-0} )) -gt 536870912 ]; then /usr/sbin/diskutil apfs resizeContainer \(shellSingleQuote(physStore)) 0; fi"
+            )
+        } else {
+            shellLines.append("if [ \"$RESIZE_OK\" = \"0\" ]; then exit 1; fi")
+        }
+        let shellCmd = shellLines.joined(separator: "; ")
+        let appleScript = "do shell script \"\(appleScriptEscape(shellCmd))\" with administrator privileges with prompt \"Pad 7 Ultra 硬件助手需要管理员权限在线无损补全 APFS 储存空间（零丢数据、无需重启）。\""
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            p.arguments = ["-e", appleScript]
+            let outPipe = Pipe(), errPipe = Pipe()
+            p.standardOutput = outPipe; p.standardError = errPipe
+            do {
+                try p.run()
+                let outStr = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                let errStr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                p.waitUntilExit()
+                let afterInfo = Self.probe()
+                DispatchQueue.main.async {
+                    if p.terminationStatus == 0 {
+                        completion(.success(afterInfo))
+                    } else {
+                        let combined = (errStr + "\n" + outStr).trimmingCharacters(in: .whitespacesAndNewlines)
+                        let canceled = combined.contains("-128") || combined.localizedCaseInsensitiveContains("User canceled")
+                        let msg = canceled ? "已取消管理员授权，未对磁盘做任何修改。" : "扩容执行失败：\(combined)"
+                        completion(.failure(NSError(domain: "JinghuStorage", code: Int(p.terminationStatus), userInfo: [NSLocalizedDescriptionKey: msg])))
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async { completion(.failure(error)) }
+            }
+        }
+    }
+}
+
 // MARK: - Embedded Xiaomi Focus Pen (M80P / P81C) BLE & Dock Controller
 
 private func cbDynKey(_ sym: String) -> String? {
@@ -483,6 +797,7 @@ private struct TelemetrySnapshot {
     var dispLogH = 1068
     var dispHz = 120.0
     var tbuFlips: UInt64 = 0
+    var tbuSkips: UInt64 = 0
     var tbuFaults: Int = 0
     var brightnessPct: Int = 50
     // DVFS & CPU/GPU/DDR
@@ -510,6 +825,7 @@ private struct TelemetrySnapshot {
     var vdecPoffCount = 0
     var vdecOkFrames = 0
     var vdecErrFrames = 0
+    var vdecArenaStr = ""
     var vdecRaw = ""
     // Battery & Charging
     var battSoc = 0
@@ -538,6 +854,11 @@ private struct TelemetrySnapshot {
     var fpHudState = ""
     var fpDaemonAlive = false
     var perfDiagRaw = ""
+    // Storage & Physical Keyboard
+    var storageInfo = StorageExpansionInfo()
+    var pogoAttached = false
+    var extKeyboards: [String] = []
+    var virtualKbdEnabled = false
 }
 
 private final class TelemetryCollector {
@@ -600,6 +921,9 @@ private final class TelemetryCollector {
             s.vdecPoffCount = extractInt(vdec, pattern: #"poff=(\d+)"#) ?? 0
             s.vdecOkFrames = extractInt(vdec, pattern: #"dec\(ok=(\d+)"#) ?? 0
             s.vdecErrFrames = extractInt(vdec, pattern: #"err=(\d+)"#) ?? 0
+            if let r = vdec.range(of: #"arena=[^\s]+"#, options: .regularExpression) {
+                s.vdecArenaStr = String(vdec[r])
+            }
         }
 
         // Stylus, DP & NPU
@@ -642,6 +966,7 @@ private final class TelemetryCollector {
         snap.maliDirtySync = UInt64(extractInt(s, pattern: #"ms=(\d+)/"#) ?? 0)
         snap.maliSeedSkips = UInt64(extractInt(s, pattern: #"ms=\d+/(\d+)/"#) ?? 0)
         snap.tbuFlips = UInt64(extractInt(s, pattern: #"tbu=(\d+)"#) ?? 0)
+        snap.tbuSkips = UInt64(extractInt(s, pattern: #",sk(\d+),"#) ?? 0)
         snap.tbuFaults = extractInt(s, pattern: #",e(\d+)/"#) ?? 0
         snap.touchClkKhz = extractInt(s, pattern: #"tch=(\d+)/"#) ?? 0
         let tier = extractInt(s, pattern: #"t=(\d+)"#) ?? 1
@@ -678,7 +1003,7 @@ private final class TelemetryCollector {
             icon: "display",
             title: "14\" OLED 屏幕与零拷贝显示",
             summary: "\(s.dispPxW)×\(s.dispPxH) @ \(Int(round(s.dispHz)))Hz · 亮度 \(s.brightnessPct)%",
-            detail: "RCH9 TBU 零拷贝翻帧 \(s.tbuFlips) 次 · 故障 \(s.tbuFaults)",
+            detail: "DPU V21 零拷贝 \(s.tbuFlips) 帧 · 同帧跳过 \(s.tbuSkips) · 故障 \(s.tbuFaults)",
             level: (s.dispHz >= 119.0 && s.tbuFaults == 0) ? .ok : .warn
         ))
 
@@ -693,11 +1018,12 @@ private final class TelemetryCollector {
 
         // 3. VC9000D VDEC
         let vdecState = s.vdecHwOn ? "运行中 (\(s.vdecClkMhz)MHz)" : "3s空闲自动下电 (0MHz · 已休眠\(s.vdecPoffCount)次)"
+        let arenaDesc = s.vdecArenaStr.isEmpty ? "DPB 池就绪" : s.vdecArenaStr
         items.append(SubsystemItem(
             icon: "film.fill",
             title: "VC9000D 4K 10-bit 视频硬解",
             summary: s.vdecReady ? "VideoToolbox 原生硬解 · \(vdecState)" : "未就绪",
-            detail: "累计硬解 \(s.vdecOkFrames) 帧 · 错误 \(s.vdecErrFrames)",
+            detail: "累计硬解 \(s.vdecOkFrames) 帧 · 错误 \(s.vdecErrFrames) · \(arenaDesc)",
             level: (s.vdecReady && s.vdecErrFrames == 0) ? .ok : (s.vdecReady ? .warn : .fail)
         ))
 
@@ -745,7 +1071,7 @@ private final class TelemetryCollector {
             icon: "hifispeaker.2.fill",
             title: "8 扬声器全景声系统",
             summary: s.audioDevice,
-            detail: "CS35L41B ×4 + ADSP 原生 CoreAudio 通道",
+            detail: "4×CS35L43 + 4×CS35L45 + Halo DSP (v1.7-s4 硬件保护)",
             level: s.audioDevice.contains("未检测") ? .warn : .ok
         ))
 
@@ -805,9 +1131,32 @@ private final class TelemetryCollector {
         items.append(SubsystemItem(
             icon: "memorychip.fill",
             title: "统一内存与系统稳定性",
-            summary: String(format: "已用 %.1f / %.0f GB (%.0f%%) · 已运行 %@", s.memUsedGB, s.memTotalGB, s.memPct, s.uptimeStr),
-            detail: "macOS 27.3 (26C5035r) · Mali TILER_OOM 动态扩容 · UFS 持久化数据卷",
+            summary: String(format: "已用 %.1f / %.2f GB (%.0f%%) · 已运行 %@", s.memUsedGB, s.memTotalGB, s.memPct, s.uptimeStr),
+            detail: "macOS 27.3 (26C5035r) · Tri-WOMA 扩展内存 · UFS 持久化数据卷",
             level: s.memPct < 88.0 ? .ok : .warn
+        ))
+
+        // 14. Storage (SHNGDATA v2) & Physical Keyboard Auto-Hide
+        let st = s.storageInfo
+        let storageSummary: String
+        let storageDetail: String
+        if st.canExpand {
+            storageSummary = String(format: "当前 %.1f GiB · 可一键无损扩容 +%.1f GiB", st.currentGiB, st.expandableGiB)
+            storageDetail = String(format: "底层 SHNGDATA %.1f GiB · 剩余可用 %.1f GiB（前往「系统更新与存储」一键扩容）", st.wholeGiB, st.availGiB)
+        } else if st.currentTotalBytes > 0 {
+            storageSummary = String(format: "总容量 %.1f GiB · 可用 %.1f GiB (已用满)", st.currentGiB, st.availGiB)
+            let kbdDesc = s.pogoAttached ? "Pogo 键盘已连接" : (s.extKeyboards.isEmpty ? "触控模式" : "外接键盘(\(s.extKeyboards.first ?? ""))")
+            storageDetail = "SHNGDATA v2 空间已满载 · 键盘: \(kbdDesc) · 悬浮键盘\(s.virtualKbdEnabled ? "显示" : "隐藏")"
+        } else {
+            storageSummary = "正在读取 APFS 容器与物理键盘状态…"
+            storageDetail = "支持应用内一键无损扩容与外接键盘自动隐藏悬浮键盘"
+        }
+        items.append(SubsystemItem(
+            icon: "internaldrive.fill",
+            title: "UFS 储存空间 & 物理键盘联动",
+            summary: storageSummary,
+            detail: storageDetail,
+            level: st.canExpand ? .warn : .ok
         ))
 
         return items
@@ -1622,10 +1971,11 @@ private final class DashboardWindowController: NSWindowController, NSWindowDeleg
     private let otaMirrorPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let otaCheckBtn = NSButton(title: "检查在线更新", target: nil, action: nil)
     private let otaInstallBtn = NSButton(title: "下载并安装 OTA 更新", target: nil, action: nil)
-    private let otaLocalBtn = NSButton(title: "选择本地更新包 (.zip)", target: nil, action: nil)
-    private let otaWebBtn = NSButton(title: "打开 GitHub Releases", target: nil, action: nil)
+    private let otaLocalBtn = NSButton(title: "本地更新包 (.zip)", target: nil, action: nil)
+    private let otaExpandBtn = NSButton(title: "一键补全储存空间", target: nil, action: nil)
+    private let otaWebBtn = NSButton(title: "GitHub Releases", target: nil, action: nil)
     private let otaProgressBar = NSProgressIndicator()
-    private let otaProgressLabel = NSTextField(labelWithString: "就绪 · 支持同版本 macOS 27.3 一键 OTA 与本地 .zip 离线更新（100% SHA-256 双向核验，用户数据严格零触碰）")
+    private let otaProgressLabel = NSTextField(labelWithString: "就绪 · 支持同版本 macOS 27.3 一键 OTA、本地 .zip 更新与 SHNGDATA v2 一键扩容")
     private let otaLogView = NSTextView()
     private let otaManager = OtaUpdateManager()
     private var latestSnap = TelemetrySnapshot()
@@ -1633,6 +1983,7 @@ private final class DashboardWindowController: NSWindowController, NSWindowDeleg
     weak var penController: FocusPenController?
     var onExportReport: (() -> Void)?
     var onToggleKeepAwake: (() -> Void)?
+    var onExpandStorage: (() -> Void)?
     var isKeepAwakeOn: (() -> Bool)?
 
     init() {
@@ -1695,7 +2046,7 @@ private final class DashboardWindowController: NSWindowController, NSWindowDeleg
         tabView.autoresizingMask = [.width, .height]
 
         let t1 = NSTabViewItem(identifier: "overview")
-        t1.label = "硬件体检 (13项)"
+        t1.label = "硬件体检 (14项)"
         t1.view = buildOverviewTab()
         tabView.addTabViewItem(t1)
 
@@ -1715,7 +2066,7 @@ private final class DashboardWindowController: NSWindowController, NSWindowDeleg
         tabView.addTabViewItem(t4)
 
         let t5 = NSTabViewItem(identifier: "update")
-        t5.label = "系统更新 (OTA)"
+        t5.label = "系统更新与存储"
         t5.view = buildUpdateTab()
         tabView.addTabViewItem(t5)
 
@@ -1780,7 +2131,7 @@ private final class DashboardWindowController: NSWindowController, NSWindowDeleg
         otaCheckBtn.target = self
         otaCheckBtn.action = #selector(otaCheckOnline)
         otaCheckBtn.bezelStyle = .rounded
-        otaCheckBtn.frame = NSRect(x: 16, y: 262, width: 132, height: 32)
+        otaCheckBtn.frame = NSRect(x: 16, y: 262, width: 120, height: 32)
         v.addSubview(otaCheckBtn)
 
         otaInstallBtn.target = self
@@ -1788,19 +2139,25 @@ private final class DashboardWindowController: NSWindowController, NSWindowDeleg
         otaInstallBtn.bezelStyle = .rounded
         otaInstallBtn.keyEquivalent = ""
         otaInstallBtn.isEnabled = false
-        otaInstallBtn.frame = NSRect(x: 158, y: 262, width: 184, height: 32)
+        otaInstallBtn.frame = NSRect(x: 144, y: 262, width: 168, height: 32)
         v.addSubview(otaInstallBtn)
 
         otaLocalBtn.target = self
         otaLocalBtn.action = #selector(otaPickLocalZip)
         otaLocalBtn.bezelStyle = .rounded
-        otaLocalBtn.frame = NSRect(x: 352, y: 262, width: 180, height: 32)
+        otaLocalBtn.frame = NSRect(x: 320, y: 262, width: 146, height: 32)
         v.addSubview(otaLocalBtn)
+
+        otaExpandBtn.target = self
+        otaExpandBtn.action = #selector(handleExpandStorage)
+        otaExpandBtn.bezelStyle = .rounded
+        otaExpandBtn.frame = NSRect(x: 474, y: 262, width: 168, height: 32)
+        v.addSubview(otaExpandBtn)
 
         otaWebBtn.target = self
         otaWebBtn.action = #selector(otaOpenReleasesWeb)
         otaWebBtn.bezelStyle = .rounded
-        otaWebBtn.frame = NSRect(x: 542, y: 262, width: 164, height: 32)
+        otaWebBtn.frame = NSRect(x: 650, y: 262, width: 154, height: 32)
         v.addSubview(otaWebBtn)
 
         // Progress bar + status
@@ -2324,7 +2681,8 @@ private final class DashboardWindowController: NSWindowController, NSWindowDeleg
         chartPower.push(s.battWatts, label: String(format: "%+.1f W", s.battWatts))
         chartTemp.push(s.battTempC, label: String(format: "%.1f °C", s.battTempC))
         chartGpu.push(Double(s.gpuMhz), label: "\(s.gpuMhz) MHz (T\(s.dvfsTier))")
-        chartMem.push(s.memPct, label: String(format: "%.1f / %.0f GB", s.memUsedGB, s.memTotalGB))
+        chartMem.push(s.memPct, label: String(format: "%.1f / %.2f GB", s.memUsedGB, s.memTotalGB))
+        refreshStorageButton(info: s.storageInfo)
 
         telemetryText.stringValue = """
         SoC 集群频率 : A520 \(s.cpuMhz[0]) MHz | A725L \(s.cpuMhz[1]) MHz | A725H \(s.cpuMhz[2]) MHz | X925 \(s.cpuMhz[3]) MHz  (DVFS Tier \(s.dvfsTier))
@@ -2338,6 +2696,15 @@ private final class DashboardWindowController: NSWindowController, NSWindowDeleg
 
     @objc private func handleExport() { onExportReport?() }
     @objc private func handleKeepAwake() { onToggleKeepAwake?() }
+    @objc private func handleExpandStorage() { onExpandStorage?() }
+
+    func refreshStorageButton(info: StorageExpansionInfo) {
+        if info.canExpand {
+            otaExpandBtn.title = String(format: "一键扩容 (+%.0f GiB)", info.expandableGiB)
+        } else {
+            otaExpandBtn.title = "检查/补全储存空间"
+        }
+    }
 
     @objc private func toggleMetalBench() {
         metalRunning.toggle()
@@ -2477,18 +2844,25 @@ private final class DashboardWindowController: NSWindowController, NSWindowDeleg
 private final class JinghuStatusApp: NSObject, NSApplicationDelegate {
     private let collector = TelemetryCollector()
     private let penController = FocusPenController()
+    private let vkbdController = VirtualKeyboardController()
     private var statusItem: NSStatusItem!
     private var menu = NSMenu()
     private var menuSummaryItem = NSMenuItem(title: "正在加载…", action: nil, keyEquivalent: "")
     private var menuSocItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private var menuVdecItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private var menuPenItem = NSMenuItem(title: "焦点笔：待机", action: #selector(showPenDashboard), keyEquivalent: "p")
+    private var menuExpandStorageItem: NSMenuItem!
+    private var menuAutoHideKbdItem: NSMenuItem!
+    private var menuToggleVkbdItem: NSMenuItem!
     private var menuKeepAwakeItem: NSMenuItem!
     private var dashboard: DashboardWindowController?
     private var timer: Timer?
     private var sleepAssertionId: IOPMAssertionID = 0
     private var keepAwake = false
     private var latestSnap = TelemetrySnapshot()
+    private var cachedStorageInfo = StorageExpansionInfo()
+    private var storageProbeInFlight = false
+    private var lastStorageProbeTime: Date = .distantPast
 
     private var currentPollInterval: TimeInterval = 5.0
     private var tickCount: Int = 0
@@ -2504,12 +2878,22 @@ private final class JinghuStatusApp: NSObject, NSApplicationDelegate {
             }
         }
         penController.startIfUnlocked()
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(onScreenUnlocked),
+            name: Notification.Name("com.apple.screenIsUnlocked"), object: nil)
+        vkbdController.sync()
+        refreshStorageProbeAsync(force: true)
         let openDashboard = !CommandLine.arguments.contains("--menubar-only")
         if openDashboard {
             showDashboard()
         }
         refreshNow()
         rescheduleTimer(interval: openDashboard ? 2.0 : 5.0)
+    }
+
+    @objc private func onScreenUnlocked() {
+        penController.onSessionReady()
+        vkbdController.sync()
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
@@ -2555,6 +2939,20 @@ private final class JinghuStatusApp: NSObject, NSApplicationDelegate {
         menuKeepAwakeItem.target = self
         menu.addItem(menuKeepAwakeItem)
 
+        menuAutoHideKbdItem = NSMenuItem(title: "连接物理键盘时自动隐藏悬浮键盘", action: #selector(toggleAutoHideKbd), keyEquivalent: "")
+        menuAutoHideKbdItem.target = self
+        menuAutoHideKbdItem.state = vkbdController.autoHideEnabled ? .on : .off
+        menu.addItem(menuAutoHideKbdItem)
+
+        menuToggleVkbdItem = NSMenuItem(title: "显示悬浮虚拟键盘", action: #selector(toggleVirtualKeyboard), keyEquivalent: "")
+        menuToggleVkbdItem.target = self
+        menu.addItem(menuToggleVkbdItem)
+        menu.addItem(.separator())
+
+        menuExpandStorageItem = NSMenuItem(title: "一键补全 macOS 储存空间…", action: #selector(expandStorageInteractive), keyEquivalent: "s")
+        menuExpandStorageItem.target = self
+        menu.addItem(menuExpandStorageItem)
+
         let exportItem = NSMenuItem(title: "导出完整硬件诊断报告到桌面", action: #selector(exportReport), keyEquivalent: "e")
         exportItem.target = self
         menu.addItem(exportItem)
@@ -2588,6 +2986,7 @@ private final class JinghuStatusApp: NSObject, NSApplicationDelegate {
             d.penController = penController
             d.onExportReport = { [weak self] in self?.exportReport() }
             d.onToggleKeepAwake = { [weak self] in self?.toggleKeepAwake() }
+            d.onExpandStorage = { [weak self] in self?.expandStorageInteractive() }
             d.isKeepAwakeOn = { [weak self] in self?.keepAwake ?? false }
             dashboard = d
         }
@@ -2616,6 +3015,115 @@ private final class JinghuStatusApp: NSObject, NSApplicationDelegate {
             keepAwake = (rc == kIOReturnSuccess)
         }
         menuKeepAwakeItem.state = keepAwake ? .on : .off
+    }
+
+    @objc private func toggleAutoHideKbd() {
+        vkbdController.autoHideEnabled = !vkbdController.autoHideEnabled
+        menuAutoHideKbdItem.state = vkbdController.autoHideEnabled ? .on : .off
+        vkbdController.sync()
+        menuToggleVkbdItem.state = vkbdController.isVirtualKeyboardEnabled() ? .on : .off
+    }
+
+    @objc private func toggleVirtualKeyboard() {
+        vkbdController.toggleManual()
+        menuToggleVkbdItem.state = vkbdController.isVirtualKeyboardEnabled() ? .on : .off
+    }
+
+    private func refreshStorageProbeAsync(force: Bool = false) {
+        if storageProbeInFlight { return }
+        if !force && Date().timeIntervalSince(lastStorageProbeTime) < 30.0 { return }
+        storageProbeInFlight = true
+        DispatchQueue.global(qos: .utility).async {
+            let info = StorageExpansionManager.probe()
+            DispatchQueue.main.async {
+                self.cachedStorageInfo = info
+                self.lastStorageProbeTime = Date()
+                self.storageProbeInFlight = false
+                if info.canExpand {
+                    self.menuExpandStorageItem.title = String(format: "一键补全储存空间 (+%.1f GiB 可用)…", info.expandableGiB)
+                } else if info.currentTotalBytes > 0 {
+                    self.menuExpandStorageItem.title = String(format: "储存空间状态 (%.1f GiB 已满载)…", info.currentGiB)
+                } else {
+                    self.menuExpandStorageItem.title = "一键补全 macOS 储存空间…"
+                }
+                self.dashboard?.refreshStorageButton(info: info)
+            }
+        }
+    }
+
+    @objc private func expandStorageInteractive() {
+        NSApp.activate(ignoringOtherApps: true)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let info = StorageExpansionManager.probe()
+            DispatchQueue.main.async {
+                self.cachedStorageInfo = info
+                self.lastStorageProbeTime = Date()
+                self.dashboard?.refreshStorageButton(info: info)
+
+                guard !info.containerDisk.isEmpty else {
+                    let a = NSAlert()
+                    a.alertStyle = .warning
+                    a.messageText = "未能识别 APFS 数据容器"
+                    a.informativeText = "请确认当前运行在 Pad 7 Ultra macOS 环境下，或运行 diskutil list 检查磁盘状态。"
+                    a.addButton(withTitle: "好的")
+                    a.runModal()
+                    return
+                }
+
+                if !info.canExpand {
+                    let a = NSAlert()
+                    a.alertStyle = .informational
+                    if info.wholeDiskBytes <= 70_000_000_000 {
+                        a.messageText = String(format: "底层虚拟盘当前为 %.1f GiB，暂无可扩空间", info.wholeGiB)
+                        a.informativeText = "原因可能是：\n1. 尚未重启进入 v1.0.8+ 内核；\n2. 最初分配给 macOS (linux 分区) 的总容量 ≤ 85 GiB（前 20 GiB 固定为只读系统，数据盘 64 GiB 已占满）。"
+                    } else {
+                        a.messageText = String(format: "储存空间已满载 (%.1f GiB)", info.currentGiB)
+                        a.informativeText = String(format: "APFS 容器 (/dev/%@) 已用满底层 SHNGDATA 全部容量 (%.1f GiB)，当前剩余可用 %.1f GiB，无需重复扩容。", info.containerDisk, info.wholeGiB, info.availGiB)
+                    }
+                    a.addButton(withTitle: "好的")
+                    a.runModal()
+                    return
+                }
+
+                let confirm = NSAlert()
+                confirm.alertStyle = .informational
+                confirm.messageText = String(format: "发现 +%.1f GiB 可用未分配空间，是否一键在线无损扩容？", info.expandableGiB)
+                confirm.informativeText = String(format: """
+                • APFS 容器盘符：/dev/%@（底层 /dev/%@）
+                • 当前容器容量：%.2f GiB（可用 %.2f GiB）
+                • 底层磁盘总容量：%.2f GiB
+                • 预计扩容增量：+%.2f GiB
+
+                在线扩容采用原生 diskutil apfs resizeContainer，零丢数据、无需重启。点击「开始扩容」后将请求管理员授权。
+                """, info.containerDisk, info.physStore.isEmpty ? info.physWhole : info.physStore,
+                     info.currentGiB, info.availGiB, info.wholeGiB, info.expandableGiB)
+                confirm.addButton(withTitle: "开始无损扩容")
+                confirm.addButton(withTitle: "取消")
+                guard confirm.runModal() == .alertFirstButtonReturn else { return }
+
+                StorageExpansionManager.expandElevated(info: info) { res in
+                    switch res {
+                    case .failure(let err):
+                        let a = NSAlert()
+                        a.alertStyle = .warning
+                        a.messageText = "储存空间扩容未完成"
+                        a.informativeText = err.localizedDescription
+                        a.addButton(withTitle: "好的")
+                        a.runModal()
+                    case .success(let after):
+                        self.cachedStorageInfo = after
+                        self.lastStorageProbeTime = Date()
+                        self.dashboard?.refreshStorageButton(info: after)
+                        let a = NSAlert()
+                        a.alertStyle = .informational
+                        a.messageText = "储存空间补全成功！"
+                        a.informativeText = String(format: "macOS 数据卷已在线无损扩容：\n• 扩容前：%.2f GiB\n• 扩容后：%.2f GiB（可用 %.2f GiB）\n\n无需重启，所有数据 100%% 完好保留。", info.currentGiB, after.currentGiB, after.availGiB)
+                        a.addButton(withTitle: "太棒了")
+                        a.runModal()
+                    }
+                }
+            }
+        }
     }
 
     @objc private func exportReport() {
@@ -2661,7 +3169,16 @@ private final class JinghuStatusApp: NSObject, NSApplicationDelegate {
         let dashVisible = (dashboard?.window?.isVisible == true)
         rescheduleTimer(interval: dashVisible ? 2.0 : 5.0)
 
-        let snap = collector.collect()
+        vkbdController.sync()
+        menuAutoHideKbdItem.state = vkbdController.autoHideEnabled ? .on : .off
+        menuToggleVkbdItem.state = vkbdController.isVirtualKeyboardEnabled() ? .on : .off
+        refreshStorageProbeAsync(force: false)
+
+        var snap = collector.collect()
+        snap.storageInfo = cachedStorageInfo
+        snap.pogoAttached = vkbdController.pogoAttached
+        snap.extKeyboards = vkbdController.externalKeyboardNames
+        snap.virtualKbdEnabled = vkbdController.isVirtualKeyboardEnabled()
         latestSnap = snap
 
         let pwr = String(format: "%+.0fW", snap.battWatts)

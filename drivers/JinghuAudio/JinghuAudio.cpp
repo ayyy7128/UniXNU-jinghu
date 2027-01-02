@@ -125,6 +125,9 @@ volatile uint32_t jinghu_audio_adsp_ok  = 0u;
 volatile uint32_t jinghu_audio_mldo7_ok = 0u;
 volatile uint32_t jinghu_audio_starts   = 0u;
 volatile uint32_t jinghu_audio_periods  = 0u;
+volatile uint32_t jinghu_audio_v17_ok   = 0u;
+volatile uint32_t jinghu_audio_v17_dc_w1c = 0u;
+volatile uint32_t jinghu_audio_v17_faults = 0u;
 volatile int32_t  jinghu_audio_err      = 0;
 volatile uint32_t jinghu_audio_mic_ok      = 0u;
 volatile uint32_t jinghu_audio_mic_devid   = 0u;
@@ -148,6 +151,28 @@ constexpr uint32_t kRingFrames     = SHENG_AUDIO_RING_FRAMES;   /* 65536 */
 constexpr uint32_t kLeadFrames     = 4u * kPeriodFrames;        /* 1920 (40 ms: safely covers macOS 1024-frame CoreAudio IO cycles) */
 constexpr uint32_t kKeepWarmBlocks = 500u;                      /* 500 x 10 ms = 5.0 s warm PA standby (0 ms restart!) */
 constexpr uint32_t kOutMutedBit    = (1u << 4);                 /* shared with ShengAudioPlugIn.c */
+
+/* Audio v1.7-s4 CS35L43 (CS35L42-compatible) & CS35L45 hardware safety register constants
+ * (strictly separated by chip_type: NEVER write CS35L43 regs to CS35L45 tweeters!) */
+constexpr uint32_t kCs35l43RegBlockEn2      = 0x0000201Cu;
+constexpr uint32_t kCs35l43RegIrq1Eint3     = 0x00010018u;
+constexpr uint32_t kCs35l43RegIrq1Sts1      = 0x00010090u;
+constexpr uint32_t kCs35l43RegIrq1Sts2      = 0x00010094u;
+constexpr uint32_t kCs35l43Eint1FatalHw     = 0x0C700000u; /* AMP_SHORT|TEMP_ERR|BST_SHORT|BST_DCM_UVP|BST_OVP */
+constexpr uint32_t kCs35l43Eint1DcRise      = 0x10000000u;
+constexpr uint32_t kCs35l43Eint1DcFall      = 0x20000000u;
+constexpr uint32_t kCs35l43Eint1GlobalEnA   = 0x00008000u;
+constexpr uint32_t kCs35l43Eint1StartupW1c  = (kCs35l43Eint1DcRise | kCs35l43Eint1DcFall | kCs35l43Eint1GlobalEnA);
+constexpr uint32_t kCs35l43Eint1AllErrors   = (kCs35l43Eint1FatalHw | kCs35l43Eint1DcRise);
+constexpr uint32_t kCs35l43Eint2PllUnlock   = 0x20000000u;
+constexpr uint32_t kCs35l43Sts2PllLock      = 0x10000000u;
+constexpr uint32_t kCs35l43Eint3Critical    = 0x00000010u;
+constexpr uint32_t kCs35l43AmpHpfPcmEn      = 0x00008000u; /* AMP_CTRL bit 15: hardware DC blocker */
+constexpr uint32_t kCs35l43BlkEn2Safety     = 0x00101000u; /* VPBR_EN (bit 12) | AMP_DRE_EN (bit 20) */
+constexpr uint32_t kCs35l43NgConfigStock    = 0x00003F75u; /* Stock jinghu 16245: -114 dBFS, 800 ms hold */
+constexpr uint32_t kCs35l45RegIrq1Eint2     = 0x0000E014u;
+constexpr uint32_t kCs35l45RegIrq1Eint3     = 0x0000E018u;
+constexpr uint32_t kCs35l45Eint1FatalHw     = 0x80020100u; /* AMP_SHORT_ERR|TEMP_ERR|BST_SHORT_ERR */
 
 /* Onboard CS47L92 (I2C2 @ 0x1A) + I2S9/TDM9 + HiFi5 ADSP NORMAL_RECORD constants */
 constexpr uint64_t kPaI2c2              = 0xEC102000ULL;
@@ -950,6 +975,179 @@ static void loadAllHaloDsp(JinghuAudioCtx *e)
            e->aud.pa_present_mask, e->aud.pa_dsp_mask);
 }
 
+/* Audio v1.7-s4: W1C clear all sticky IRQ latches on both CS35L43 woofers & CS35L45 tweeters */
+static void jinghuSmartPaClearStickyIrqs(const O1AudOps *ops, const O1AudState *st)
+{
+    if (!ops || !st) return;
+    for (uint32_t i = 0u; i < st->pa_count; ++i) {
+        const O1AUDIO_PA_STATUS *pa = &st->pa[i];
+        if (!pa->present) continue;
+        if (pa->chip_type == O1AUDIO_PA_CS35L43_WOOFER) {
+            (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, CS35L43_REG_IRQ1_EINT_1, 0xFFFFFFFFu);
+            (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, CS35L43_REG_IRQ1_EINT_2, 0xFFFFFFFFu);
+            (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, kCs35l43RegIrq1Eint3,    0xFFFFFFFFu);
+        } else if (pa->chip_type == O1AUDIO_PA_CS35L45_TWEETER) {
+            (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, CS35L45_REG_IRQ1_EINT_1, 0xFFFFFFFFu);
+            (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, kCs35l45RegIrq1Eint2,    0xFFFFFFFFu);
+            (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, kCs35l45RegIrq1Eint3,    0xFFFFFFFFu);
+        }
+    }
+}
+
+/* Audio v1.7-s4: Post-Halo hardware safety hardening (strictly separated CS35L43 vs CS35L45!) */
+static void jinghuSmartPaApplyV17Safety(JinghuAudioCtx *e)
+{
+    if (!e) return;
+    O1AudOps ops = makeOps(e);
+    uint32_t ngEn = 1u;
+    (void)PE_parse_boot_argn("jinghu-audio-ng", &ngEn, sizeof(ngEn));
+
+    uint32_t wConfigured = 0u, tFenced = 0u;
+    uint32_t sampleAc = 0u, sampleWd = 0u, sampleEn2 = 0u, sampleNg = 0u;
+
+    for (uint32_t i = 0u; i < e->aud.pa_count; ++i) {
+        O1AUDIO_PA_STATUS *pa = &e->aud.pa[i];
+        if (!pa->present) continue;
+
+        if (pa->chip_type == O1AUDIO_PA_CS35L43_WOOFER) {
+            /* 1. Ensure AMP_CTRL bit 15 (AMP_HPF_PCM_EN hardware DC blocker) stays armed & preserved */
+            uint32_t ac = 0u;
+            if (o1aud_pa_rd32(&ops, &e->aud, pa->bus_id, pa->addr7, CS35L43_REG_AMP_CTRL, &ac) == O1AUD_OK) {
+                uint32_t nextAc = ac | kCs35l43AmpHpfPcmEn;
+                if (nextAc != ac) {
+                    (void)o1aud_pa_wr32(&ops, &e->aud, pa->bus_id, pa->addr7, CS35L43_REG_AMP_CTRL, nextAc);
+                }
+                pa->boot_amp_ctrl |= kCs35l43AmpHpfPcmEn;
+                if (wConfigured == 0u) sampleAc = nextAc;
+            }
+
+            /* 2. ALIVE_DCIN_WD (0x7424): exact Android cs35l43.c normal status-only DC watchdog (WD_MODE=0|THLD=1|EN=1) */
+            uint32_t wd = 0u;
+            if (o1aud_pa_rd32(&ops, &e->aud, pa->bus_id, pa->addr7, CS35L43_REG_ALIVE_DCIN_WD, &wd) == O1AUD_OK) {
+                uint32_t nextWd = (wd & ~0x00000C7Fu) | 0x00000003u;
+                if (nextWd != wd) {
+                    (void)o1aud_pa_wr32(&ops, &e->aud, pa->bus_id, pa->addr7, CS35L43_REG_ALIVE_DCIN_WD, nextWd);
+                }
+                if (wConfigured == 0u) sampleWd = nextWd;
+            }
+
+            /* 3. BLOCK_ENABLES2 (0x201C): RMW-set VPBR_EN (bit 12) | AMP_DRE_EN (bit 20), preserving Halo DSP bits */
+            uint32_t en2 = 0u;
+            if (o1aud_pa_rd32(&ops, &e->aud, pa->bus_id, pa->addr7, kCs35l43RegBlockEn2, &en2) == O1AUD_OK) {
+                uint32_t nextEn2 = en2 | kCs35l43BlkEn2Safety;
+                if (nextEn2 != en2) {
+                    (void)o1aud_pa_wr32(&ops, &e->aud, pa->bus_id, pa->addr7, kCs35l43RegBlockEn2, nextEn2);
+                }
+                if (wConfigured == 0u) sampleEn2 = nextEn2;
+            }
+
+            /* 4. NG_CONFIG (0x6808): stock jinghu 0x3F75 (-114 dBFS, 800 ms hold) for zero idle hiss */
+            if (ngEn != 0u) {
+                (void)o1aud_pa_wr32(&ops, &e->aud, pa->bus_id, pa->addr7, CS35L43_REG_NG_CONFIG, kCs35l43NgConfigStock);
+                if (wConfigured == 0u) sampleNg = kCs35l43NgConfigStock;
+            }
+            wConfigured++;
+        } else if (pa->chip_type == O1AUDIO_PA_CS35L45_TWEETER) {
+            /* Fail-closed tweeter gate: if Halo DSP did not boot on this CS35L45, lock strictly muted */
+            if ((e->aud.pa_dsp_mask & (1u << i)) == 0u) {
+                o1aud_smartpa_mute_one(&ops, &e->aud, pa);
+                tFenced++;
+            }
+        }
+    }
+
+    jinghuSmartPaClearStickyIrqs(&ops, &e->aud);
+    jinghu_audio_v17_ok = (wConfigured > 0u) ? 1u : 0u;
+    printf("[JINGHU_AUD] v1.7-s4 safety armed: l43=%u l45_fenced=%u ac=0x%08x wd=0x%08x en2=0x%08x ng=0x%04x\n",
+           wConfigured, tFenced, sampleAc, sampleWd, sampleEn2, sampleNg);
+}
+
+/* Audio v1.7-s4: Live EINT1/STS1/EINT2/STS2/EINT3 health monitor across all 8 SmartPAs.
+ * Returns true if a real hardware fault tripped (all amps are immediately muted & powered down). */
+static bool jinghuSmartPaCheckV17Health(const O1AudOps *ops, O1AudState *st, uint32_t *startupDcClearedMask)
+{
+    if (!ops || !st) return false;
+    bool anyFault = false;
+
+    for (uint32_t i = 0u; i < st->pa_count; ++i) {
+        O1AUDIO_PA_STATUS *pa = &st->pa[i];
+        if (!pa->present) continue;
+
+        if (pa->chip_type == O1AUDIO_PA_CS35L43_WOOFER) {
+            uint32_t eint1 = 0u, sts1 = 0u, eint2 = 0u, sts2 = 0u, eint3 = 0u;
+            if (o1aud_pa_rd32(ops, st, pa->bus_id, pa->addr7, CS35L43_REG_IRQ1_EINT_1, &eint1) != O1AUD_OK ||
+                o1aud_pa_rd32(ops, st, pa->bus_id, pa->addr7, kCs35l43RegIrq1Sts1,    &sts1)  != O1AUD_OK) {
+                continue;
+            }
+            (void)o1aud_pa_rd32(ops, st, pa->bus_id, pa->addr7, CS35L43_REG_IRQ1_EINT_2, &eint2);
+            (void)o1aud_pa_rd32(ops, st, pa->bus_id, pa->addr7, kCs35l43RegIrq1Sts2,    &sts2);
+            (void)o1aud_pa_rd32(ops, st, pa->bus_id, pa->addr7, kCs35l43RegIrq1Eint3,   &eint3);
+
+            bool fatal = false;
+            if (((eint1 | sts1) & kCs35l43Eint1FatalHw) != 0u) {
+                fatal = true; /* AMP_SHORT | TEMP_ERR | BST_SHORT | BST_DCM_UVP | BST_OVP */
+            } else if ((sts1 & kCs35l43Eint1DcRise) != 0u) {
+                fatal = true; /* Live DC active right now */
+            } else if ((eint1 & kCs35l43Eint1DcRise) != 0u) {
+                const uint32_t bit = (1u << i);
+                const bool alreadyCleared = startupDcClearedMask && ((*startupDcClearedMask & bit) != 0u);
+                const bool selfClearedStartup =
+                    !alreadyCleared &&
+                    ((eint1 & kCs35l43Eint1DcFall) != 0u) &&
+                    ((eint1 & kCs35l43Eint1GlobalEnA) != 0u);
+                if (selfClearedStartup) {
+                    /* Exact Android cs35l43.c:2644-2647 double-W1C clear + immediate re-verify */
+                    (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, CS35L43_REG_IRQ1_EINT_1, kCs35l43Eint1StartupW1c);
+                    (void)o1aud_pa_wr32(ops, st, pa->bus_id, pa->addr7, CS35L43_REG_IRQ1_EINT_1, kCs35l43Eint1StartupW1c);
+                    if (startupDcClearedMask) *startupDcClearedMask |= bit;
+                    __atomic_fetch_add(&jinghu_audio_v17_dc_w1c, 1u, __ATOMIC_RELAXED);
+                    uint32_t re1 = 0u, rs1 = 0u;
+                    (void)o1aud_pa_rd32(ops, st, pa->bus_id, pa->addr7, CS35L43_REG_IRQ1_EINT_1, &re1);
+                    (void)o1aud_pa_rd32(ops, st, pa->bus_id, pa->addr7, kCs35l43RegIrq1Sts1,    &rs1);
+                    if (((re1 | rs1) & kCs35l43Eint1AllErrors) != 0u) {
+                        eint1 = re1;
+                        sts1 = rs1;
+                        fatal = true;
+                    }
+                } else {
+                    fatal = true; /* Un-fallen, mid-stream, or repeated DC fault */
+                }
+            }
+            if ((eint2 & kCs35l43Eint2PllUnlock) != 0u && (sts2 & kCs35l43Sts2PllLock) == 0u) {
+                fatal = true;
+            }
+            if ((eint3 & kCs35l43Eint3Critical) != 0u) {
+                fatal = true;
+            }
+            if (fatal) {
+                pa->fault_flags = (eint1 | sts1) & kCs35l43Eint1AllErrors;
+                if (pa->fault_flags == 0u) pa->fault_flags = 1u;
+                printf("[JINGHU_AUD] CRITICAL v1.7-s4 FAULT PA[%u:%s] i2c%u@0x%02x e1=0x%08x s1=0x%08x e2=0x%08x s2=0x%08x e3=0x%08x\n",
+                       i, pa->label, pa->bus_id, pa->addr7, eint1, sts1, eint2, sts2, eint3);
+                anyFault = true;
+            }
+        } else if (pa->chip_type == O1AUDIO_PA_CS35L45_TWEETER && ((st->pa_dsp_mask & (1u << i)) != 0u)) {
+            uint32_t e1 = 0u;
+            if (o1aud_pa_rd32(ops, st, pa->bus_id, pa->addr7, CS35L45_REG_IRQ1_EINT_1, &e1) == O1AUD_OK) {
+                if ((e1 & kCs35l45Eint1FatalHw) != 0u) {
+                    pa->fault_flags = e1 & kCs35l45Eint1FatalHw;
+                    printf("[JINGHU_AUD] CRITICAL v1.7-s4 CS35L45 FAULT PA[%u:%s] i2c%u@0x%02x e1=0x%08x\n",
+                           i, pa->label, pa->bus_id, pa->addr7, e1);
+                    anyFault = true;
+                }
+            }
+        }
+    }
+
+    if (anyFault) {
+        o1aud_smartpa_mute_all_and_powerdown(ops, st);
+        st->fault_auto_mute_cnt++;
+        __atomic_fetch_add(&jinghu_audio_v17_faults, 1u, __ATOMIC_RELAXED);
+        return true;
+    }
+    return false;
+}
+
 static int adspVotePower(JinghuAudioCtx *e, bool on)
 {
     if (!e->voteMng.va) return -1;
@@ -1275,6 +1473,9 @@ static bool probeHardware(JinghuAudioCtx *e)
     /* Boot stock Cirrus Halo DSP firmware + per-speaker tuning + factory ReDC across all 8 PAs! */
     loadAllHaloDsp(e);
 
+    /* Apply Audio v1.7-s4 hardware safety (DC blocker, normal DC watchdog, DRE/VPBR, stock NG, W1C IRQs) */
+    jinghuSmartPaApplyV17Safety(e);
+
     /* Non-fatal probe of CS47L92 onboard microphone codec (I2C2 @ 0x1A); never blocks 8-speaker playback! */
     bool micOk = cs47ProbeAndConfig(e);
     e->micReady = micOk ? 1u : 0u;
@@ -1379,6 +1580,8 @@ static void runUnifiedAudioSession(JinghuAudioCtx *e)
     int64_t outBaseLead = 0;
     uint32_t outIdleWarmBlocks = 0u, outWarmHits = 0u, outUnderruns = 0u;
     uint32_t outFaultTick = 0u, outMaxPeak = 0u;
+    uint32_t outStartupDcClearedMask = 0u;
+    bool     outInitialHealthChecked = false;
     uint32_t outStartResyncs = 0u, outStartLate = 0u, outStartHoles = 0u, outStartDrops = 0u;
 
     /* Input (CS47L92 + TDM9) capture state */
@@ -1439,6 +1642,12 @@ static void runUnifiedAudioSession(JinghuAudioCtx *e)
             return false;
         }
         IOSleep(2);
+
+        /* Audio v1.7-s4: W1C clear all sticky IRQ1_EINT_1/2/3 latches immediately before unmute
+         * so stale PLL_UNLOCK from a prior stop never false-trips stream #2+! */
+        jinghuSmartPaClearStickyIrqs(&ops, &e->aud);
+        outStartupDcClearedMask = 0u;
+        outInitialHealthChecked = false;
 
         O1AudStatus vrc = (e->aud.pa_dsp_mask != 0u)
             ? o1aud_smartpa_set_volume(&ops, &e->aud, 0, CS35L43_DSP_PROTECTED_GAIN, 0, 0)
@@ -1743,12 +1952,18 @@ static void runUnifiedAudioSession(JinghuAudioCtx *e)
 
             if (!wantOut && outIdleWarmBlocks >= kKeepWarmBlocks) {
                 stopOutputHw();
-            } else if (++outFaultTick >= 500u) {
-                outFaultTick = 0u;
-                if (o1aud_smartpa_check_faults(&ops, &e->aud)) {
-                    jinghu_audio_err = -23;
-                    printf("[JINGHU_AUD] CRITICAL: SmartPA fault detected -> auto-muted!\n");
-                    stopOutputHw();
+            } else {
+                outFaultTick++;
+                const bool earlyCheck = (!outInitialHealthChecked && outFaultTick >= 25u);
+                if (earlyCheck || outFaultTick >= 500u) {
+                    if (earlyCheck) outInitialHealthChecked = true;
+                    if (outFaultTick >= 500u) outFaultTick = 0u;
+                    if (jinghuSmartPaCheckV17Health(&ops, &e->aud, &outStartupDcClearedMask) ||
+                        o1aud_smartpa_check_faults(&ops, &e->aud)) {
+                        jinghu_audio_err = -23;
+                        printf("[JINGHU_AUD] CRITICAL: SmartPA v1.7-s4 fault detected -> auto-muted!\n");
+                        stopOutputHw();
+                    }
                 }
             }
         }

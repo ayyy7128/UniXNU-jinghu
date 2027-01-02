@@ -25,6 +25,7 @@
 #include "IrisMedia.h"
 #include "XringVcodecCore.h"
 #include "XringD5500AbiCore.h"
+#include "XringD5500DpbArenaCore.h"
 #include "XringVdecH264Core.h"
 #include "XringVdecHevcCore.h"
 
@@ -166,7 +167,15 @@ struct DmaBuf {
     uint8_t *va;
     uint64_t pa;
     size_t   size;
+    bool     fromArena;
 };
+
+/* Boot-reserved persistent 80 MiB contiguous WC DPB Arena (VCodec v2.7) */
+static IOLock *gArenaLock = nullptr;
+static XringD5500DpbArena gDpbArena = {};
+static IOBufferMemoryDescriptor *gArenaChunkMds[XRING_D5500_ARENA_MAX_CHUNKS] = {};
+static volatile uint32_t gArenaFallbackAllocs = 0u;
+static bool gArenaInited = false;
 
 static inline void cacheCleanPoC(const void *va, size_t len)
 {
@@ -225,7 +234,96 @@ static bool dmaAllocEx(DmaBuf *buf, size_t sizeBytes, IOOptionBits cacheMode)
     return true;
 }
 
+static void initPersistentDpbArena(void)
+{
+    if (gArenaInited) return;
+    gArenaInited = true;
+    if (!gArenaLock) {
+        gArenaLock = IOLockAlloc();
+        if (!gArenaLock) return;
+    }
+    xring_d5500_arena_init(&gDpbArena);
+
+    uint32_t targetMb = XRING_D5500_ARENA_TARGET_BYTES >> 20; /* 80 MiB default */
+    (void)PE_parse_boot_argn("jinghu-vdec-arena-mb", &targetMb, sizeof(targetMb));
+    if (targetMb == 0u) {
+        kprintf("[JINGHU_VDEC] persistent DPB arena disabled by jinghu-vdec-arena-mb=0\n");
+        return;
+    }
+    if (targetMb > 160u) targetMb = 160u;
+    const uint32_t targetBytes = targetMb * 1024u * 1024u;
+    static const uint32_t kTryChunkSizes[3] = { 16u * 1024u * 1024u, 8u * 1024u * 1024u, 4u * 1024u * 1024u };
+    const IOOptionBits opts = static_cast<IOOptionBits>(kIODirectionInOut) |
+                              static_cast<IOOptionBits>(kIOMemoryMapperNone) |
+                              static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous) |
+                              static_cast<IOOptionBits>(kIOMapWriteCombineCache);
+
+    IOLockLock(gArenaLock);
+    for (uint32_t sIdx = 0u; sIdx < 3u && gDpbArena.total_bytes < targetBytes &&
+                             gDpbArena.chunk_count < XRING_D5500_ARENA_MAX_CHUNKS; ++sIdx) {
+        const uint32_t csz = kTryChunkSizes[sIdx];
+        while (gDpbArena.total_bytes + csz <= targetBytes &&
+               gDpbArena.chunk_count < XRING_D5500_ARENA_MAX_CHUNKS) {
+            IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+                kernel_task, opts, csz, ((1ULL << 40) - 1ULL) & ~0x3FFFULL);
+            if (!md) break;
+            if (md->prepare() != kIOReturnSuccess) {
+                md->release();
+                break;
+            }
+            IOByteCount segLen = 0u;
+            uint64_t pa = static_cast<uint64_t>(md->getPhysicalSegment(0u, &segLen, kIOMemoryMapperNone));
+            uintptr_t va = reinterpret_cast<uintptr_t>(md->getBytesNoCopy());
+            const uint32_t idxBefore = gDpbArena.chunk_count;
+            if (!va || pa == 0ULL || segLen < csz || (pa & 0x3FFFULL) != 0ULL || pa >= (1ULL << 40) ||
+                !xring_d5500_arena_add_chunk(&gDpbArena, va, pa, csz)) {
+                md->complete();
+                md->release();
+                break;
+            }
+            gArenaChunkMds[idxBefore] = md;
+        }
+    }
+    const uint32_t chunks = gDpbArena.chunk_count;
+    const uint32_t totalMb = gDpbArena.total_bytes >> 20;
+    IOLockUnlock(gArenaLock);
+    kprintf("[JINGHU_VDEC] persistent DPB arena ready: %u/%u MiB (%u WC chunks, <40-bit)\n",
+            totalMb, targetMb, chunks);
+}
+
+static bool dmaAllocFromArenaOnly(DmaBuf *buf, size_t sizeBytes)
+{
+    if (!buf || sizeBytes == 0u || !gArenaLock) return false;
+    memset(buf, 0, sizeof(*buf));
+    XringD5500ArenaAllocOut ao = {};
+    IOLockLock(gArenaLock);
+    const bool ok = (gDpbArena.chunk_count > 0u) && xring_d5500_arena_alloc(&gDpbArena, sizeBytes, &ao);
+    IOLockUnlock(gArenaLock);
+    if (!ok) return false;
+    uint8_t *va = reinterpret_cast<uint8_t *>(ao.va);
+    memset(va, 0, ao.size);
+    cacheCleanInvalPoC(va, ao.size);
+    buf->md = nullptr;
+    buf->va = va;
+    buf->pa = ao.pa;
+    buf->size = ao.size;
+    buf->fromArena = true;
+    return true;
+}
+
 static bool dmaAlloc(DmaBuf *buf, size_t sizeBytes)
+{
+    if (dmaAllocFromArenaOnly(buf, sizeBytes)) {
+        return true;
+    }
+    if (dmaAllocEx(buf, sizeBytes, static_cast<IOOptionBits>(kIOMapWriteCombineCache))) {
+        __atomic_fetch_add(&gArenaFallbackAllocs, 1u, __ATOMIC_RELAXED);
+        return true;
+    }
+    return false;
+}
+
+static bool dmaAllocRawWc(DmaBuf *buf, size_t sizeBytes)
 {
     return dmaAllocEx(buf, sizeBytes, static_cast<IOOptionBits>(kIOMapWriteCombineCache));
 }
@@ -238,7 +336,11 @@ static bool dmaAllocCacheable(DmaBuf *buf, size_t sizeBytes)
 static void dmaFree(DmaBuf *buf)
 {
     if (!buf) return;
-    if (buf->md) {
+    if (buf->fromArena && buf->pa != 0ULL && buf->size != 0u && gArenaLock) {
+        IOLockLock(gArenaLock);
+        (void)xring_d5500_arena_free(&gDpbArena, buf->pa, buf->size);
+        IOLockUnlock(gArenaLock);
+    } else if (buf->md) {
         buf->md->complete();
         buf->md->release();
     }
@@ -463,9 +565,11 @@ static void freeSessionDpb(VdecSession *s)
             memset(&s->dpbPool[i], 0, sizeof(s->dpbPool[i]));
             s->dpbPool[i].poolIdx = -1;
         } else if (s->dpbPool[i].y.va || s->dpbPool[i].uv.va || s->dpbPool[i].dmv.va) {
-            /* Recycle ONLY complete large (>=4 MiB Y) dynamically allocated slots into gDpbPool */
+            /* Recycle ONLY non-arena large (>=4 MiB Y) dynamically allocated slots into gDpbPool;
+             * arena-backed extents MUST return straight to gDpbArena for immediate coalescing! */
             bool cached = false;
-            if (s->dpbPool[i].y.va && s->dpbPool[i].uv.va && s->dpbPool[i].dmv.va &&
+            if (!s->dpbPool[i].y.fromArena && !s->dpbPool[i].uv.fromArena && !s->dpbPool[i].dmv.fromArena &&
+                s->dpbPool[i].y.va && s->dpbPool[i].uv.va && s->dpbPool[i].dmv.va &&
                 s->dpbPool[i].y.size >= (4u * 1024u * 1024u)) {
                 IOLockLock(gLock);
                 for (uint32_t p = 0u; p < kDpbPoolTotalSlots; ++p) {
@@ -526,6 +630,8 @@ static bool ensureSharedScratch(void);
 
 static void preallocWorkerDmaPools(void)
 {
+    /* Reserve persistent 80 MiB contiguous WC DPB Arena FIRST while boot RAM is unfragmented */
+    initPersistentDpbArena();
     (void)ensureSharedScratch();
     /* PPU output buffers are CPU-read every frame: allocate Normal Cacheable (~25 GB/s memcpy)
      * instead of Write-Combine (~120 MB/s uncached reads -> eliminates ~190ms/frame 4K stall!). */
@@ -534,9 +640,11 @@ static void preallocWorkerDmaPools(void)
     uint32_t ok = 0u;
     for (uint32_t i = 0u; i < kDpbPoolTotalSlots; ++i) {
         DmaBuf ty = {}, tuv = {}, tdmv = {};
-        if (dmaAlloc(&ty, kDpbSlotYBytes) &&
-            dmaAlloc(&tuv, kDpbSlotUvBytes) &&
-            dmaAlloc(&tdmv, kDpbSlotDmvBytes)) {
+        /* Keep dedicated 4K DPB pool outside the 80 MiB persistent arena so 4K & multi-stream 1080p
+         * never contend and both remain 100% immune to long-uptime physical fragmentation. */
+        if (dmaAllocRawWc(&ty, kDpbSlotYBytes) &&
+            dmaAllocRawWc(&tuv, kDpbSlotUvBytes) &&
+            dmaAllocRawWc(&tdmv, kDpbSlotDmvBytes)) {
             IOLockLock(gLock);
             gDpbPool[i].y = ty;
             gDpbPool[i].uv = tuv;
@@ -553,7 +661,8 @@ static void preallocWorkerDmaPools(void)
             break;
         }
     }
-    kprintf("[JINGHU_VDEC] async prealloc: ppu=%u+%uMB dpb_pool=%u/%u slots\n",
+    kprintf("[JINGHU_VDEC] async prealloc: arena=%uMB ppu=%u+%uMB dpb_pool=%u/%u slots\n",
+            static_cast<unsigned>(gDpbArena.total_bytes >> 20),
             static_cast<unsigned>(gPpuYBuf.size >> 20),
             static_cast<unsigned>(gPpuUvBuf.size >> 20), ok, kDpbPoolTotalSlots);
 }
@@ -651,15 +760,41 @@ static bool ensureSessionDpb(VdecSession *s, uint32_t codedW, uint32_t codedH,
     for (uint32_t i = 0u; i < XRING_H264_MAX_DPB_POOL; ++i) {
         s->dpbPool[i].poolIdx = -1;
     }
+    /* Placement policy:
+     *   - <= 1080p streams (dpbY <= 3 MiB): prefer the 80 MiB coalescing DPB Arena first so
+     *     multiple concurrent streams & rapid feed swipes pack tightly with 0 fragmentation
+     *     while leaving the 8 dedicated 17 MiB 4K pool slots untouched.
+     *   - 4K streams (dpbY > 3 MiB): borrow dedicated 4K pool slots first, then seamlessly
+     *     overflow into the 80 MiB persistent DPB Arena (and IOBufferMemoryDescriptor last). */
+    const bool preferArenaFirst = (dpbY <= (3u * 1024u * 1024u));
     for (uint32_t i = 0u; i < wantSlots; ++i) {
-        if (!borrowGlobalDpbSlot(&s->dpbPool[i], dpbY, dpbUv, dmv)) {
-            s->dpbPool[i].poolIdx = -1;
-            if (!dmaAlloc(&s->dpbPool[i].y, dpbY) ||
-                !dmaAlloc(&s->dpbPool[i].uv, dpbUv) ||
-                !dmaAlloc(&s->dpbPool[i].dmv, dmv)) {
-                freeSessionDpb(s);
-                return false;
+        bool slotOk = false;
+        if (preferArenaFirst) {
+            if (dmaAllocFromArenaOnly(&s->dpbPool[i].y, dpbY) &&
+                dmaAllocFromArenaOnly(&s->dpbPool[i].uv, dpbUv) &&
+                dmaAllocFromArenaOnly(&s->dpbPool[i].dmv, dmv)) {
+                s->dpbPool[i].poolIdx = -1;
+                slotOk = true;
+            } else {
+                dmaFree(&s->dpbPool[i].y);
+                dmaFree(&s->dpbPool[i].uv);
+                dmaFree(&s->dpbPool[i].dmv);
             }
+        }
+        if (!slotOk && borrowGlobalDpbSlot(&s->dpbPool[i], dpbY, dpbUv, dmv)) {
+            slotOk = true;
+        }
+        if (!slotOk) {
+            s->dpbPool[i].poolIdx = -1;
+            if (dmaAlloc(&s->dpbPool[i].y, dpbY) &&
+                dmaAlloc(&s->dpbPool[i].uv, dpbUv) &&
+                dmaAlloc(&s->dpbPool[i].dmv, dmv)) {
+                slotOk = true;
+            }
+        }
+        if (!slotOk) {
+            freeSessionDpb(s);
+            return false;
         }
     }
     s->dpbPoolW = codedW;
@@ -1233,18 +1368,28 @@ static void vdecWorkerMain(void *, wait_result_t)
 /* Sysctl kern.jinghu_vdec_status & kern.jinghu_vdec_div for live diagnostics & clock tuning */
 static int jinghu_vdec_status_sysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 {
-    char buf[384];
+    char buf[512];
     uint32_t divCur = gVdecClkDivCur;
     uint32_t sw = gVdecClkSw;
     uint32_t pmhz = vdecParentMhz(sw);
+    XringD5500ArenaStats ast = {};
+    if (gArenaLock) {
+        IOLockLock(gArenaLock);
+        xring_d5500_arena_get_stats(&gDpbArena, &ast);
+        IOLockUnlock(gArenaLock);
+    }
     snprintf(buf, sizeof(buf),
-             "ready=%u hw=%u(vcd=0x%08x,sw=%u,clk=%uMHz,div=%u->%u,poff=%u) pool=%u/%u(want=%u) sess=%u(open=%u,close=%u) "
+             "ready=%u hw=%u(vcd=0x%08x,sw=%u,clk=%uMHz,div=%u->%u,poff=%u) pool=%u/%u(want=%u) "
+             "arena=%u/%u/%uM(c:%u,h:%u,m:%u,mg:%u,fb:%u) sess=%u(open=%u,close=%u) "
              "dec(ok=%u,err=%u,hevc10=%u,hevc8=%u,h264=%u,last=%ux%u,%uus,rc=%d) "
              "vt(stg=%u,open=%u,sess=%u,in=%u,out=%u,err=%u@%u/%d)",
              gReady ? 1u : 0u,
              gHwAcquired ? 1u : 0u, gHwVcdId, sw,
              gHwAcquired ? (pmhz / (divCur + 1u)) : 0u, gVdecClkDivOrig, divCur, gStatHwPowerOffs,
              gDpbPoolUsedCount, gDpbPoolReadyCount, gStatWantSlots,
+             ast.used_bytes >> 20, ast.peak_used_bytes >> 20, ast.total_bytes >> 20,
+             ast.chunk_count, ast.alloc_hits, ast.alloc_misses, ast.coalesce_merges,
+             __atomic_load_n(&gArenaFallbackAllocs, __ATOMIC_RELAXED),
              gStatActiveSessions, gStatOpens, gStatCloses,
              gStatFramesOk, gStatFramesErr, gStatHevc10, gStatHevc8, gStatH264,
              gStatLastW, gStatLastH, gStatLastUs, gStatLastErr,
@@ -1644,6 +1789,16 @@ int iris_media_qbuf(unsigned device, uint32_t session, void *v4l2_buffer, IOMemo
 
 /* Stubs for weak hooks referenced by XringVcodecHw.cpp in static Mach-O link */
 extern "C" void xring_vcodec_d5500_boot_hook(uint32_t, uint32_t) {}
+extern "C" void xring_vcodec_d5500_get_arena_stats(XringD5500ArenaStats *out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (gArenaLock) {
+        IOLockLock(gArenaLock);
+        xring_d5500_arena_get_stats(&gDpbArena, out);
+        IOLockUnlock(gArenaLock);
+    }
+}
 extern "C" void xring_vcodec_d5500_get_stats(uint32_t *out_enabled, uint32_t *out_published,
                                              uint32_t *out_sessions, uint32_t *out_frames_ok,
                                              uint32_t *out_frames_err, int32_t *out_last_err)

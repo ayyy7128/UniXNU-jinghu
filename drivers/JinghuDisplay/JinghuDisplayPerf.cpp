@@ -65,10 +65,14 @@ extern char jinghu_stylus_raw_str[256] __attribute__((weak_import));
 extern volatile uint64_t jinghu_dpu_tbu_flips __attribute__((weak_import));
 extern volatile uint64_t jinghu_dpu_tbu_hits __attribute__((weak_import));
 extern volatile uint64_t jinghu_dpu_tbu_misses __attribute__((weak_import));
+extern volatile uint64_t jinghu_dpu_tbu_skips __attribute__((weak_import));
+extern volatile uint64_t jinghu_dpu_tbu_coalesced __attribute__((weak_import));
+extern volatile uint64_t jinghu_dpu_vsync_guards __attribute__((weak_import));
 extern volatile uint32_t jinghu_dpu_tbu_faults __attribute__((weak_import));
 extern volatile uint32_t jinghu_dpu_tbu_fault_dbg __attribute__((weak_import));
 extern volatile uint32_t jinghu_dpu_tbu_fault_st __attribute__((weak_import));
 extern volatile uint64_t jinghu_dpu_irq_count __attribute__((weak_import));
+extern void jinghu_dpu_invalidate_latch(void) __attribute__((weak_import));
 extern volatile int32_t  xring_batt_temp_c10 __attribute__((weak_import));
 extern volatile uint32_t xring_batt_ext __attribute__((weak_import));
 
@@ -1306,7 +1310,7 @@ namespace {
 static void publishPerfPropsToBacklight()
 {
     if (!gOledBacklight) return;
-    char buf[256] = {};
+    char buf[320] = {};
     const uint64_t mirq = (&xring_mali_job_irq_count != nullptr) ? xring_mali_job_irq_count : 0ULL;
     const uint64_t mwake = (&xring_mali_irq_wakes != nullptr) ? xring_mali_irq_wakes : 0ULL;
     const uint32_t mstorm = (&xring_mali_irq_storm_trips != nullptr) ? xring_mali_irq_storm_trips : 0u;
@@ -1314,6 +1318,9 @@ static void publishPerfPropsToBacklight()
     const uint64_t tbuF = (&jinghu_dpu_tbu_flips != nullptr) ? jinghu_dpu_tbu_flips : 0ULL;
     const uint64_t tbuH = (&jinghu_dpu_tbu_hits != nullptr) ? jinghu_dpu_tbu_hits : 0ULL;
     const uint64_t tbuM = (&jinghu_dpu_tbu_misses != nullptr) ? jinghu_dpu_tbu_misses : 0ULL;
+    const uint64_t tbuSk = (&jinghu_dpu_tbu_skips != nullptr) ? jinghu_dpu_tbu_skips : 0ULL;
+    const uint64_t tbuCo = (&jinghu_dpu_tbu_coalesced != nullptr) ? jinghu_dpu_tbu_coalesced : 0ULL;
+    const uint64_t dVg = (&jinghu_dpu_vsync_guards != nullptr) ? jinghu_dpu_vsync_guards : 0ULL;
     const uint32_t tbuE = (&jinghu_dpu_tbu_faults != nullptr) ? jinghu_dpu_tbu_faults : 0u;
     const uint32_t tbuDbg = (&jinghu_dpu_tbu_fault_dbg != nullptr) ? jinghu_dpu_tbu_fault_dbg : 0u;
     const uint32_t tbuSt = (&jinghu_dpu_tbu_fault_st != nullptr) ? jinghu_dpu_tbu_fault_st : 0u;
@@ -1322,13 +1329,16 @@ static void publishPerfPropsToBacklight()
     const uint64_t mSeed = (&xring_mali_seed_skips != nullptr) ? xring_mali_seed_skips : 0ULL;
     const uint64_t mFb = (&xring_mali_fallback_sync_bos != nullptr) ? xring_mali_fallback_sync_bos : 0ULL;
     const uint64_t mPwroff = (&xring_mali_pwroff_updates != nullptr) ? xring_mali_pwroff_updates : 0ULL;
-    snprintf(buf, sizeof(buf), "j=%llu w=%llu s=%u tpc=%u ms=%llu/%llu/%llu tbu=%llu(%llu/%llu,e%u/%x/%x,di=%llu) pm=R%u/c%u,%u,%u,%u/g%u/d%u/u%u,%u/s%dC/po%llu t=%u",
+    snprintf(buf, sizeof(buf), "j=%llu w=%llu s=%u tpc=%u ms=%llu/%llu/%llu tbu=%llu(%llu/%llu,sk%llu,co%llu,vg%llu,e%u/%x/%x,di=%llu) pm=R%u/c%u,%u,%u,%u/g%u/d%u/u%u,%u/s%dC/po%llu t=%u",
              static_cast<unsigned long long>(mirq), static_cast<unsigned long long>(mwake),
              mstorm, mtpc,
              static_cast<unsigned long long>(mDirty), static_cast<unsigned long long>(mSeed),
              static_cast<unsigned long long>(mFb),
              static_cast<unsigned long long>(tbuF), static_cast<unsigned long long>(tbuH),
-             static_cast<unsigned long long>(tbuM), tbuE, tbuDbg, tbuSt, static_cast<unsigned long long>(dIrq),
+             static_cast<unsigned long long>(tbuM),
+             static_cast<unsigned long long>(tbuSk), static_cast<unsigned long long>(tbuCo),
+             static_cast<unsigned long long>(dVg),
+             tbuE, tbuDbg, tbuSt, static_cast<unsigned long long>(dIrq),
              gPmRegime, gVotedCpu[0], gVotedCpu[1], gVotedCpu[2], gVotedCpu[3],
              gVotedGpu, jinghu_dvfs_ddr_mbps, gPmLastCpuBusyMax, gPmLastGpuBusyPm, gPmSocMaxC,
              static_cast<unsigned long long>(mPwroff), gActiveDvfsTier);
@@ -1410,6 +1420,9 @@ extern "C" void sheng_backlight_display(bool on)
     }
     const bool wasBlank = (__atomic_load_n(&gDisplayBlanked, __ATOMIC_ACQUIRE) != 0u);
     __atomic_store_n(&gDisplayBlanked, on ? 0u : 1u, __ATOMIC_RELEASE);
+    if (wasBlank != !on && &jinghu_dpu_invalidate_latch != nullptr) {
+        jinghu_dpu_invalidate_latch();
+    }
     if (gOledBacklight) {
         gOledBacklight->setDisplayPower(on);
     }
@@ -1424,6 +1437,9 @@ extern "C" void jinghu_backlight_set_lid_blank(uint32_t blank)
     const bool isBlank = (blank != 0u);
     __atomic_store_n(&gLidBlanked, isBlank ? 1u : 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gDisplayBlanked, isBlank ? 1u : 0u, __ATOMIC_RELEASE);
+    if (&jinghu_dpu_invalidate_latch != nullptr) {
+        jinghu_dpu_invalidate_latch();
+    }
     if (gOledBacklight) {
         gOledBacklight->setDisplayPower(!isBlank);
     }
