@@ -326,6 +326,76 @@ def build_tbd_stubs(objs: list[Path], mesa_libs: list[Path]) -> list[Path]:
     return stub_dylibs
 
 
+def stage_pipeline(pipeline: Path, gen_dir: Path) -> Path:
+    staged = gen_dir / pipeline.name
+    text = pipeline.read_text()
+    header = MESA_SRC / "src/panfrost/compiler/pan_compiler.h"
+    if "bool is_sw_vs" not in header.read_text():
+        text = text.replace(
+            "pan_varying_collect_formats(&varying_layout, nir, arch, false);",
+            "pan_varying_collect_formats(&varying_layout, nir, arch);",
+        )
+    # Skip wasted double-compile on massive uber-shaders (e.g. QuartzCore fixed_frag_* with
+    # fc_generic=1) that always exceed 126 FAU words when promote_immediates=true.
+    text = text.replace(
+        "nir_shader *nir_retry = pan_inputs.fau.promote_immediates ? nir_shader_clone(nullptr, nir) : nullptr;",
+        "if (pan_inputs.fau.promote_immediates) {\n"
+        "        nir_function_impl *ep_impl = nir_shader_get_entrypoint(nir);\n"
+        "        if (ep_impl && ep_impl->num_blocks > 128u) {\n"
+        "            pan_inputs.fau.promote_immediates = false;\n"
+        "        }\n"
+        "    }\n"
+        "    nir_shader *nir_retry = pan_inputs.fau.promote_immediates ? nir_shader_clone(nullptr, nir) : nullptr;",
+        1,
+    )
+    if not staged.exists() or staged.read_text() != text:
+        staged.write_text(text)
+    return staged
+
+
+def compile_mali_objects(obj_dir, gen_dir, staged_bc, common_defs, inc_flags, mesa_inc):
+    groups = (AIR_DIR, COMP_DIR, CSF_DIR, CACHE_DIR, RT_DIR)
+    if (COMP_DIR / "src/va_pipeline.cpp").is_file():
+        # The C API frontend targets Adreno. Build only the Valhall translation units.
+        sources = [
+            path for group in groups for path in sorted((group / "src").iterdir())
+            if path.suffix in (".cpp", ".c") and path.name != "air_to_nir_cabi.cpp"
+        ]
+        inc_flags = inc_flags + [f"-I{group / 'src'}" for group in groups]
+        for root in (MESA_BLD, MESA_SRC):
+            inc_flags.extend(["-isystem", str(root / "src/panfrost/compiler/bifrost/valhall")])
+    else:
+        # Older checkouts use one translation unit per component.
+        staged_air = gen_dir / "air_to_nir.cpp"
+        shutil.copy2(AIR_DIR / "src/air_to_nir.cpp", staged_air)
+        sources = [
+            staged_bc, AIR_DIR / "src/air_metadata.cpp", AIR_DIR / "src/mtlb_parser.cpp",
+            staged_air, COMP_DIR / "src/mali_valhall_pipeline.cpp", CSF_DIR / "src/csf_mali_v13.c",
+            CACHE_DIR / "src/nm_valhall_cache.cpp", RT_DIR / "src/nm_mali_runtime.cpp",
+        ]
+
+    headers = [Path(__file__), ABI_DIR / "XringMaliCsfABI.h"]
+    for group in groups:
+        headers.extend(group.rglob("*.h"))
+        headers.extend(group.rglob("*.hpp"))
+    objects = []
+    for src in sources:
+        if src.name == "bitcode_reader.cpp":
+            src = staged_bc
+        elif src.name in ("va_pipeline.cpp", "mali_valhall_pipeline.cpp"):
+            src = stage_pipeline(src, gen_dir)
+        obj = obj_dir / (src.stem + ".o")
+        if src.suffix == ".c":
+            command = [str(CC), "-std=gnu11", "-DPAN_ARCH=13"]
+        else:
+            command = [str(CXX), "-std=c++20"]
+        if needs_rebuild(src, obj, headers):
+            run([*command, "-O2", "-fPIC", "-Wno-deprecated-declarations",
+                 *common_defs, *inc_flags, *mesa_inc, "-c", str(src), "-o", str(obj)])
+        objects.append(obj)
+    return objects, headers
+
+
 def main() -> int:
     for p in (AIR_DIR, MESA_SRC, MESA_BLD, CC, CXX, ABI_DIR, MM_SRC, SDK, LD64, LLVM_AR, LLD):
         if not p.exists():
@@ -338,10 +408,6 @@ def main() -> int:
     gen_dir = BUILD_OUT / "gen"
     gen_dir.mkdir(parents=True, exist_ok=True)
 
-    staged_air = gen_dir / "air_to_nir.cpp"
-    src_air = AIR_DIR / "src/air_to_nir.cpp"
-    if not staged_air.exists() or src_air.stat().st_mtime > staged_air.stat().st_mtime:
-        shutil.copy2(src_air, staged_air)
     sys.path.insert(0, str(COMP_DIR / "tools"))
     from stage_bitcode_reader import stage_bitcode_reader
     staged_bc = stage_bitcode_reader(AIR_DIR / "src/bitcode_reader.cpp", gen_dir)
@@ -389,86 +455,10 @@ def main() -> int:
         f"-I{AIR_DIR / 'include'}",
     ]
 
-    objs: list[Path] = []
-    for name, src in [
-        ("bitcode_reader", staged_bc),
-        ("air_metadata", AIR_DIR / "src/air_metadata.cpp"),
-        ("mtlb_parser", AIR_DIR / "src/mtlb_parser.cpp"),
-        ("air_to_nir", staged_air),
-    ]:
-        obj = obj_dir / f"{name}.o"
-        if needs_rebuild(src, obj, [COMP_DIR / "src/shim_inc/air_to_nir_internal.hpp"]):
-            run([str(CXX), "-std=c++20", "-O2", "-fPIC", "-Wno-unused-parameter",
-                 "-Wno-missing-field-initializers", "-Wno-deprecated-declarations",
-                 *common_defs, *inc_flags, *mesa_inc, "-c", str(src), "-o", str(obj)])
-        objs.append(obj)
-
-    p1_orig = COMP_DIR / "src/mali_valhall_pipeline.cpp"
-    p1_src = gen_dir / "mali_valhall_pipeline.cpp"
-    p1_txt = p1_orig.read_text().replace(
-        "pan_varying_collect_formats(&varying_layout, nir, arch, false);",
-        "pan_varying_collect_formats(&varying_layout, nir, arch);",
-    )
-    # Skip wasted double-compile on massive uber-shaders (e.g. QuartzCore fixed_frag_* with
-    # fc_generic=1) that always exceed 126 FAU words when promote_immediates=true.
-    p1_txt = p1_txt.replace(
-        "nir_shader *nir_retry = pan_inputs.fau.promote_immediates ? nir_shader_clone(nullptr, nir) : nullptr;",
-        "if (pan_inputs.fau.promote_immediates) {\n"
-        "        nir_function_impl *ep_impl = nir_shader_get_entrypoint(nir);\n"
-        "        if (ep_impl && ep_impl->num_blocks > 128u) {\n"
-        "            pan_inputs.fau.promote_immediates = false;\n"
-        "        }\n"
-        "    }\n"
-        "    nir_shader *nir_retry = pan_inputs.fau.promote_immediates ? nir_shader_clone(nullptr, nir) : nullptr;",
-        1,
-    )
-    if not p1_src.exists() or p1_src.read_text() != p1_txt:
-        p1_src.write_text(p1_txt)
-    p1_obj = obj_dir / "mali_valhall_pipeline.o"
-    if needs_rebuild(p1_src, p1_obj, [COMP_DIR / "include/nm_mali_compiler.h"]):
-        run([str(CXX), "-std=c++20", "-O2", "-fPIC", "-Wall", "-Wextra",
-             "-Wno-deprecated-declarations", *common_defs, *inc_flags, *mesa_inc,
-             "-c", str(p1_src), "-o", str(p1_obj)])
-    objs.append(p1_obj)
-
-    csf_src = CSF_DIR / "src/csf_mali_v13.c"
-    csf_obj = obj_dir / "csf_mali_v13.o"
-    if needs_rebuild(csf_src, csf_obj, [CSF_DIR / "include/nm_mali_csf.h"]):
-        run([str(CC), "-std=gnu11", "-DPAN_ARCH=13", "-O2", "-fPIC", "-Wall", "-Wextra",
-             "-Wno-unused-function", "-Wno-deprecated-declarations",
-             *common_defs, f"-I{CSF_DIR / 'include'}", *mesa_inc,
-             "-c", str(csf_src), "-o", str(csf_obj)])
-    objs.append(csf_obj)
-
-    cache_src = CACHE_DIR / "src/nm_valhall_cache.cpp"
-    cache_obj = obj_dir / "nm_valhall_cache.o"
-    if needs_rebuild(cache_src, cache_obj, [CACHE_DIR / "include/nm_valhall_cache.hpp"]):
-        run([str(CXX), "-std=c++20", "-O2", "-fPIC", "-Wall", "-Wextra",
-             "-Wno-deprecated-declarations", *common_defs, *inc_flags, *mesa_inc,
-             "-c", str(cache_src), "-o", str(cache_obj)])
-    objs.append(cache_obj)
-
-    rt_src = RT_DIR / "src/nm_mali_runtime.cpp"
-    rt_obj = obj_dir / "nm_mali_runtime.o"
-    rt_deps = [
-        RT_DIR / "include/nm_mali_runtime.hpp",
-        CSF_DIR / "include/nm_mali_csf.h",
-        CSF_DIR / "include/nm_mali_csf_bridge.hpp",
-        CSF_DIR / "include/nm_mali_blit_kernels.hpp",
-        CACHE_DIR / "include/nm_valhall_cache.hpp",
-    ]
-    if needs_rebuild(rt_src, rt_obj, rt_deps):
-        run([str(CXX), "-std=c++20", "-O2", "-fPIC", "-Wall", "-Wextra",
-             "-Wno-deprecated-declarations", *common_defs, *inc_flags, *mesa_inc,
-             "-c", str(rt_src), "-o", str(rt_obj)])
-    objs.append(rt_obj)
+    objs, headers = compile_mali_objects(obj_dir, gen_dir, staged_bc, common_defs, inc_flags, mesa_inc)
 
     mm_obj = obj_dir / "NativeMaliMetalV2_macos27.o"
-    mm_deps = rt_deps + [
-        RT_DIR / "include/nm_mali_xring_backend.hpp",
-        RUNNER_DIR / "include/xring_mali_transport.hpp",
-        ABI_DIR / "XringMaliCsfABI.h",
-    ]
+    mm_deps = headers + [RUNNER_DIR / "include/xring_mali_transport.hpp"]
     if needs_rebuild(MM_SRC, mm_obj, mm_deps):
         run([str(CXX), "-ObjC++", "-std=c++20", "-fobjc-arc", "-O2", "-fPIC",
              "-Wall", "-Wextra", "-Wno-deprecated-declarations",
