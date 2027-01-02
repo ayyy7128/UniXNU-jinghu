@@ -18,3 +18,5 @@
 soc:patches/xnu/07-xring-o1-sched-x925.patch
 17-jinghu-three-clusters.patch
 18-jinghu-builtin-boot-args.patch
+13-jinghu-tri-woma-bank2-16g.patch
+19-jinghu-tri-woma-large-map.patch

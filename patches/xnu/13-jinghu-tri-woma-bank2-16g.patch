@@ -331,7 +331,7 @@
 -		high = gPhysBase & ~((pmap_paddr_t)ARM_TT_TWIG_OFFMASK);
 -	}
 -	/* The aperture's addresses for the span come out of the kernel's address space: no more than 4 GiB of it. */
--	if (high <= low || high - low > ((pmap_paddr_t)6 << 30)) {
+-	if (high <= low || high - low > ((pmap_paddr_t)4 << 30)) {
 -		arm_vm_outside_count = 0;
 -		return;
 +	if (arm_vm_outside_count > lo_end_idx) {

@@ -1,0 +1,178 @@
+Subject: [PATCH] jinghu: connect Tri-WOMA to the large kernel map and early VM sizing
+
+Pack the low, middle and high apertures below the large kernel map. Use
+their PTOV translations during bootstrap, publish only adopted pages and
+check each window when copyio crosses a virtual boundary. Keep the last
+16 MiB of Bank 2 reserved for both firmware and fallback discovery.
+
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -762,7 +762,7 @@
+ 			if (end <= base || base < hi_bank_floor || end > dma_ceiling) {
+ 				continue;
+ 			}
+-			const uint64_t bp2_base = 0x83FFFE000ULL & ~((uint64_t)PAGE_MASK);
++			const uint64_t bp2_base = 0x83F000000ULL;
+ 			if (end > bp2_base) {
+ 				if (base >= bp2_base) {
+ 					continue;
+@@ -773,7 +773,7 @@
+ 		}
+ 		/* Fallback when existing UEFI (e.g. Mu-jinghu-v81) has not yet exposed Bank 2 in EFI MemoryMap:
+ 		 * verify DT root compatible contains "xring,o1" before adopting safe [0x800000000, 0x83F000000). */
+-		if (arm_vm_outside_count == mid_end_idx) {
++		if (arm_vm_outside_count == mid_end_idx && hi_bank_floor == 0x800000000ULL) {
+ 			DTEntry root_entry;
+ 			const char *compat = NULL;
+ 			unsigned int compat_sz = 0;
+@@ -2324,10 +2324,15 @@
+ 	pmap_paddr_t base, end;
+ 
+ 	for (unsigned int i = 0; arm_vm_outside_range(i, &base, &end); i++) {
+-		end = MIN(end, arm_vm_outside_end);
++		/* Clip the final low twig if the primary span starts inside it.
++		 * The mid and high windows are already disjoint and aligned. */
++		if (base < gPhysBase) {
++			end = MIN(end, arm_vm_outside_end);
++		}
+ 		for (pmap_paddr_t pa = base & ~((pmap_paddr_t)ARM_TT_TWIG_OFFMASK);
+ 		    pa < end; pa += ARM_TT_TWIG_SIZE) {
+-			const vm_map_address_t va = arm_vm_outside_va + (pa - arm_vm_outside_base);
++			/* arm_vm_physmap_init has installed one PTOV entry per window. */
++			const vm_map_address_t va = phystokv(pa);
+ 			const tt_entry_t l1 = root[L1_TABLE_T1_INDEX(va, TCR_EL1_BOOT)];
+ 			if (!(l1 & ARM_TTE_VALID) || (l1 & ARM_TTE_TYPE_MASK) != ARM_TTE_TYPE_TABLE) {
+ 				panic("%s: missing aperture L2", __func__);
+@@ -2408,11 +2413,13 @@
+ #if defined(ARM_LARGE_MEMORY)
+ 	vm_map_size_t aperture_size = real_phys_size;
+ #if defined(ARM64_BOARD_CONFIG_BCM2837) && !XNU_MONITOR
+-	/* Keep the loader's secondary DRAM runs below the large kernel map.
+-	 * Allow for alignment of each PTOV run and the separate outside span. */
++	/* Include all three secondary DRAM windows below the large kernel map. */
+ 	arm_vm_outside_init();
+ 	aperture_size += PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE;
++	/* Each span is twig-sized. Only the first start needs alignment. */
+ 	aperture_size += ARM_TT_TWIG_SIZE + (arm_vm_outside_end - arm_vm_outside_base);
++	aperture_size += arm_vm_outside_mid_end - arm_vm_outside_mid_base;
++	aperture_size += arm_vm_outside_hi_end - arm_vm_outside_hi_base;
+ #endif
+ 	unsigned long physmap_l1_entries = ((aperture_size + ARM64_PHYSMAP_SLIDE_RANGE) >> ARM_TT_L1_SHIFT) + 1;
+ 	physmap_base = VM_MIN_KERNEL_ADDRESS - (physmap_l1_entries << ARM_TT_L1_SHIFT);
+@@ -2446,11 +2453,15 @@
+ 	physmap_end = physmap_base + real_phys_size;
+ #if defined(ARM64_BOARD_CONFIG_BCM2837)
+ 	physmap_end += PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE;
+-	if (arm_vm_outside_end != 0) {
+-		arm_vm_outside_va = ROUND_TWIG(physmap_end);
+-		arm_vm_outside_va_end = arm_vm_outside_va + (arm_vm_outside_end - arm_vm_outside_base);
+-	}
+-	if (physmap_end > VM_MIN_KERNEL_ADDRESS || arm_vm_outside_va_end > VM_MIN_KERNEL_ADDRESS) {
++	/* Pack the windows by length, never by the distance between DRAM banks.
++	 * A missing window has zero length and consumes no virtual addresses. */
++	arm_vm_outside_va = ROUND_TWIG(physmap_end);
++	arm_vm_outside_va_end = arm_vm_outside_va + (arm_vm_outside_end - arm_vm_outside_base);
++	arm_vm_outside_mid_va = arm_vm_outside_va_end;
++	arm_vm_outside_mid_va_end = arm_vm_outside_mid_va + (arm_vm_outside_mid_end - arm_vm_outside_mid_base);
++	arm_vm_outside_hi_va = arm_vm_outside_mid_va_end;
++	arm_vm_outside_hi_va_end = arm_vm_outside_hi_va + (arm_vm_outside_hi_end - arm_vm_outside_hi_base);
++	if (arm_vm_outside_hi_va_end < physmap_end || arm_vm_outside_hi_va_end > VM_MIN_KERNEL_ADDRESS) {
+ 		panic("Jinghu physical aperture overlaps kernel");
+ 	}
+ #endif
+@@ -2589,7 +2600,7 @@
+ 	 *   on large memory systems the physical aperture exists separately below
+ 	 *   the rest of the kernel virtual address space
+ 	 */
+-	init_ptpages(cpu_tte, physmap_base, ROUND_L1(MAX(physmap_end, arm_vm_outside_va_end)), TRUE, ARM_DYNAMIC_TABLE_XN | ARM_TTE_TABLE_AP(ARM_TTE_TABLE_AP_USER_NA));
++	init_ptpages(cpu_tte, physmap_base, ROUND_L1(MAX(physmap_end, arm_vm_outside_hi_va_end)), TRUE, ARM_DYNAMIC_TABLE_XN | ARM_TTE_TABLE_AP(ARM_TTE_TABLE_AP_USER_NA));
+ #endif
+ 
+ 
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -2390,22 +2390,35 @@
+ 	printf("memory outside the span: %u pages adopted, %u refused\n", adopted, refused);
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && defined(ARM_LARGE_MEMORY) && !XNU_MONITOR
++/* Walk each bitmap span once, even for overlapping firmware runs. */
++__startup_func
++static uint32_t
++ml_publish_outside_span(pmap_paddr_t base, pmap_paddr_t end)
++{
++	uint32_t count = 0;
++
++	for (pmap_paddr_t pa = base; pa < end; pa += PAGE_SIZE) {
++		if (pmap_valid_address(pa)) {
++			vm_page_create_canonical((ppnum_t)atop(pa));
++			count++;
++		}
++	}
++	return count;
++}
++#endif
++
+ __startup_func
+ static void
+ ml_adopt_outside_memory(void)
+ {
+ #if defined(ARM64_BOARD_CONFIG_BCM2837) && defined(ARM_LARGE_MEMORY) && !XNU_MONITOR
+ 	extern pmap_paddr_t arm_vm_outside_base, arm_vm_outside_end;
+-	uint32_t published = 0;
+-
+-	/* The radix tree and vm_page zone are ready now. Scan the bounded
+-	 * adoption bitmap once, even when firmware runs overlap. */
+-	for (pmap_paddr_t pa = arm_vm_outside_base; pa < arm_vm_outside_end; pa += PAGE_SIZE) {
+-		if (pmap_valid_address(pa)) {
+-			vm_page_create_canonical((ppnum_t)atop(pa));
+-			published++;
+-		}
+-	}
++	extern pmap_paddr_t arm_vm_outside_mid_base, arm_vm_outside_mid_end;
++	extern pmap_paddr_t arm_vm_outside_hi_base, arm_vm_outside_hi_end;
++	uint32_t published = ml_publish_outside_span(arm_vm_outside_base, arm_vm_outside_end);
++	published += ml_publish_outside_span(arm_vm_outside_mid_base, arm_vm_outside_mid_end);
++	published += ml_publish_outside_span(arm_vm_outside_hi_base, arm_vm_outside_hi_end);
+ 	if (published != ml_outside_memory_pages) {
+ 		panic("%s: %u published, %u adopted", __func__, published, ml_outside_memory_pages);
+ 	}
+diff --git a/osfmk/arm64/copyio_outside.h b/osfmk/arm64/copyio_outside.h
+--- a/osfmk/arm64/copyio_outside.h
++++ b/osfmk/arm64/copyio_outside.h
+@@ -4,7 +4,9 @@
+ #include <arm/pmap.h>
+ 
+ extern const vm_map_address_t arm_vm_outside_va, arm_vm_outside_va_end;
+-extern const pmap_paddr_t arm_vm_outside_base;
++extern const vm_map_address_t arm_vm_outside_mid_va, arm_vm_outside_mid_va_end;
++extern const vm_map_address_t arm_vm_outside_hi_va, arm_vm_outside_hi_va_end;
++extern const pmap_paddr_t arm_vm_outside_base, arm_vm_outside_mid_base, arm_vm_outside_hi_base;
+ 
+ /*
+  * The secondary aperture is sparse. Its linear PTOV entry also spans
+@@ -14,12 +16,20 @@
+ static inline bool
+ copyio_in_adopted_memory(uintptr_t start, uintptr_t end)
+ {
+-	if (start < arm_vm_outside_va || start >= end || end > arm_vm_outside_va_end) {
++	if (start < arm_vm_outside_va || start >= end || end > arm_vm_outside_hi_va_end) {
+ 		return false;
+ 	}
+ 
+ 	for (uintptr_t va = trunc_page(start); va < end; va += PAGE_SIZE) {
+-		pmap_paddr_t pa = arm_vm_outside_base + (va - arm_vm_outside_va);
++		/* Adjacent virtual windows can be far apart in physical memory. */
++		pmap_paddr_t pa;
++		if (va < arm_vm_outside_va_end) {
++			pa = arm_vm_outside_base + (va - arm_vm_outside_va);
++		} else if (va < arm_vm_outside_mid_va_end) {
++			pa = arm_vm_outside_mid_base + (va - arm_vm_outside_mid_va);
++		} else {
++			pa = arm_vm_outside_hi_base + (va - arm_vm_outside_hi_va);
++		}
+ 		if (!pmap_valid_address(pa)) {
+ 			return false;
+ 		}
