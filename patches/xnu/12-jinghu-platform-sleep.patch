@@ -1,5 +1,5 @@
 diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
-index 4b42199..de26578 100644
+index c50bb22..de26578 100644
 --- a/iokit/Kernel/IOPMrootDomain.cpp
 +++ b/iokit/Kernel/IOPMrootDomain.cpp
 @@ -565,6 +565,9 @@ static uint32_t         gDarkWakeFlags = kDarkWakeFlagPromotionEarly;
@@ -28,22 +28,6 @@ index 4b42199..de26578 100644
  
  			if (lowBatteryCondition || thermalEmergencyState) {
  				if (lowBatteryCondition) {
-@@ -10872,10 +10884,15 @@ notifySystemShutdown( IOService * root, uint32_t messageType )
- 				continue;
- 			}
- 
-+#if defined(HAS_APPLE_PAC) && \
-+	__has_feature(ptrauth_member_function_pointer_type_discrimination)
-+			(void)baseFunc;
-+#else
- 			if (baseFunc ==
- 			    OSMemberFunctionCast(void *, node, &IOService::systemWillShutdown)) {
- 				continue;
- 			}
-+#endif
- 
- 			depth = node->getDepth( gIOPowerPlane );
- 			if (depth <= rootDepth) {
 diff --git a/osfmk/arm/cpu_common.c b/osfmk/arm/cpu_common.c
 index eadffaf..4abc77f 100644
 --- a/osfmk/arm/cpu_common.c
@@ -73,7 +57,7 @@ index eadffaf..4abc77f 100644
  }
  
 diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
-index 53f9ce5..d555a2e 100644
+index 5036e12..d555a2e 100644
 --- a/osfmk/arm64/cpu.c
 +++ b/osfmk/arm64/cpu.c
 @@ -99,6 +99,20 @@ extern void __attribute__((noreturn)) arm64_prepare_for_sleep(boolean_t deep_sle
@@ -133,16 +117,3 @@ index 53f9ce5..d555a2e 100644
  		/* ARM64-specific preparation */
  #if APPLEVIRTUALPLATFORM
  		arm64_prepare_for_sleep(true, cpu_data_ptr->cpu_number, ml_vtophys(reset_vector_vaddr));
-@@ -1287,6 +1314,12 @@ machine_track_platform_idle(boolean_t entry)
- 	}
- }
- 
-+/* Concrete symbol for ArmCpu weak_import under static -Wl,-kernel linking. */
-+void (*arm64_platform_sleep_hook)(boolean_t boot_cpu) = NULL;
-+
-+/* AMFI CoreEntitlements DER stack alignment shift on 4 KiB native kernel (1 << 15 = 32 KiB). */
-+SECURITY_READ_ONLY_LATE(int) unixnu_kernel_stack_shift = 15;
-+
- #if WITH_CLASSIC_S2R
- void
- sleep_token_buffer_init(void)

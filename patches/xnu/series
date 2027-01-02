@@ -9,6 +9,7 @@
 06-jinghu-lockdown-mode-public-sysctl.patch
 07-jinghu-darwin26-bringup.patch
 08-jinghu-arm64e-signed-block-descriptors.patch
+12-jinghu-platform-sleep.patch
 13-jinghu-desktop-vm.patch
 14-jinghu-large-kernel-map.patch
 15-jinghu-early-memory-accounting.patch
