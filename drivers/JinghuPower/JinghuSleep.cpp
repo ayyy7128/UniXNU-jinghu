@@ -41,6 +41,8 @@ uint32_t jinghu_backlight_is_display_blank(void) __attribute__((weak_import));
 void sheng_backlight_display(bool on) __attribute__((weak_import));
 void sheng_wifi_awdl_sleep_quiesce(void) __attribute__((weak_import));
 void sheng_wifi_awdl_radio_power(int on) __attribute__((weak_import));
+void jinghu_bt_on_sleep_prepare(void) __attribute__((weak_import));
+void jinghu_bt_on_system_wake(void) __attribute__((weak_import));
 int armcpu_sleep_register(const struct armcpu_sleep_board *board) __attribute__((weak_import));
 extern volatile struct armcpu_sleep_stats armcpu_sleep_stats __attribute__((weak_import));
 extern volatile uint32_t jinghu_hall_lid_raw __attribute__((weak_import));
@@ -426,6 +428,7 @@ static IOReturn sleepWakeCb(void *, void *, natural_t message, IOService *, void
         kickWdt0LockFree();
         gWillSleepCnt = gWillSleepCnt + 1u;
         gLidClosedAtSleep = (gGpio0Va && !isLidOpenNow()) ? 1u : 0u;
+        if (&jinghu_bt_on_sleep_prepare != nullptr) jinghu_bt_on_sleep_prepare();
         if (&sheng_wifi_awdl_sleep_quiesce != nullptr) sheng_wifi_awdl_sleep_quiesce();
         const bool alreadyBlank = (&jinghu_backlight_is_display_blank != nullptr) &&
                                   (jinghu_backlight_is_display_blank() != 0u);
@@ -450,6 +453,7 @@ static IOReturn sleepWakeCb(void *, void *, natural_t message, IOService *, void
         }
         gBlankedBySleep = 0u;
         if (&sheng_wifi_awdl_radio_power != nullptr) sheng_wifi_awdl_radio_power(1);
+        if (&jinghu_bt_on_system_wake != nullptr) jinghu_bt_on_system_wake();
         printf("[JINGHU_SLEEP] WillNotSleep (aborted)\n");
         break;
 
@@ -473,6 +477,7 @@ static IOReturn sleepWakeCb(void *, void *, natural_t message, IOService *, void
         gBlankedBySleep = 0u;
         restoreGpio0Irqs();
         if (&sheng_wifi_awdl_radio_power != nullptr) sheng_wifi_awdl_radio_power(1);
+        if (&jinghu_bt_on_system_wake != nullptr) jinghu_bt_on_system_wake();
         uint32_t entries = 0u, phase = 0u, intid = 0u, reason = 0u, cpuFail = 0u, unarmed = 0u, spurious = 0u;
         uint64_t asleepMs = 0ULL;
         if (&armcpu_sleep_stats != nullptr) {

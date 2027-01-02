@@ -1,0 +1,491 @@
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -33,6 +33,10 @@
+ #include <kern/machine.h>
+ #include <kern/misc_protos.h>
+ #include <kern/queue.h>
++#include <kern/ViolinSchedX925CoreV3.h>
++#include <kern/policy_internal.h>
++#include <kern/recount.h>
++#include <pexpert/pexpert.h>
+ #include <kern/sched_clutch.h>
+ #include <kern/sched_common.h>
+ #include <kern/sched.h>
+@@ -1385,6 +1389,175 @@
+  *
+  * Initializer for clutch bucket groups.
+  */
++
++#if CONFIG_SCHED_EDGE && !SCHED_TEST_HARNESS
++_Static_assert(PSET_AMP_E == VIOLIN_X925_PSET_E, "PSET_AMP_E mismatch");
++_Static_assert(PSET_AMP_P == VIOLIN_X925_PSET_P, "PSET_AMP_P mismatch");
++_Static_assert(PSET_AMP_M == VIOLIN_X925_PSET_M, "PSET_AMP_M mismatch");
++_Static_assert(TH_BUCKET_FIXPRI == VIOLIN_X925_BUCKET_FIXPRI, "FIXPRI mismatch");
++_Static_assert(TH_BUCKET_SHARE_FG == VIOLIN_X925_BUCKET_FG, "FG mismatch");
++_Static_assert(TH_BUCKET_SHARE_IN == VIOLIN_X925_BUCKET_IN, "IN mismatch");
++_Static_assert(TH_BUCKET_SHARE_DF == VIOLIN_X925_BUCKET_DF, "DF mismatch");
++_Static_assert(TH_BUCKET_SHARE_UT == VIOLIN_X925_BUCKET_UT, "UT mismatch");
++_Static_assert(TH_BUCKET_SHARE_BG == VIOLIN_X925_BUCKET_BG, "BG mismatch");
++_Static_assert(TH_BUCKET_SCHED_MAX == VIOLIN_X925_BUCKET_MAX, "SCHED_MAX mismatch");
++_Static_assert(TASK_UNSPECIFIED == VIOLIN_X925_ROLE_UNSPECIFIED, "ROLE_UNSPEC mismatch");
++_Static_assert(TASK_FOREGROUND_APPLICATION == VIOLIN_X925_ROLE_FOREGROUND_APP, "ROLE_FG mismatch");
++_Static_assert(TASK_CONTROL_APPLICATION == VIOLIN_X925_ROLE_CONTROL_APP, "ROLE_CTRL mismatch");
++_Static_assert(TASK_GRAPHICS_SERVER == VIOLIN_X925_ROLE_GRAPHICS_SERVER, "ROLE_GFX mismatch");
++
++extern const char *proc_name_address(void *p);
++
++/* Unified Sched V3 tunables & telemetry (instant rollback via violin_x925_v3=0 or violin_sched_policy=0) */
++uint32_t violin_sched_policy   = VIOLIN_X925_REQUESTED_DEFAULT;
++uint32_t violin_x925_1t        = VIOLIN_X925_1T_DEFAULT;
++uint32_t violin_x925_v3        = VIOLIN_X925_V3_DEFAULT;
++uint32_t violin_x925_df_upmig  = VIOLIN_X925_DF_UPMIG_DEFAULT;
++uint32_t violin_x925_rot       = VIOLIN_X925_V3_ROT_DEFAULT;
++uint32_t violin_x925_rot_ms    = VIOLIN_X925_V3_ROT_MS_DEFAULT;
++static bool violin_x925_v3_parsed = false;
++
++static violin_x925_v3_rot_state_t violin_x925_rot_state = {
++	.active_cpu = -1,
++	.target_cpu = -1,
++	.preferred_cpu = 8,
++};
++
++volatile uint64_t jinghu_sched_v3_df_upmig_cnt = 0;
++volatile uint64_t jinghu_sched_v3_e_block_cnt  = 0;
++volatile uint64_t jinghu_sched_v3_a725l_hints  = 0;
++volatile uint64_t jinghu_sched_v3_p_rot_cnt    = 0;
++
++static void
++violin_x925_v3_parse_once(void)
++{
++	if (__probable(violin_x925_v3_parsed)) {
++		return;
++	}
++	uint32_t raw = VIOLIN_X925_REQUESTED_DEFAULT;
++	bool has = PE_parse_boot_argn("violin_sched_policy", &raw, sizeof(raw)) ? true : false;
++	violin_sched_policy = violin_x925_v3_sanitize_requested(has, raw, violin_sched_policy);
++
++	raw = VIOLIN_X925_1T_DEFAULT;
++	has = PE_parse_boot_argn("violin_x925_1t", &raw, sizeof(raw)) ? true : false;
++	violin_x925_1t = violin_x925_v3_sanitize_1t(has, raw);
++
++	raw = VIOLIN_X925_V3_DEFAULT;
++	has = PE_parse_boot_argn("violin_x925_v3", &raw, sizeof(raw)) ? true : false;
++	violin_x925_v3 = violin_x925_v3_sanitize_bool(has, raw, VIOLIN_X925_V3_DEFAULT);
++
++	raw = VIOLIN_X925_DF_UPMIG_DEFAULT;
++	has = PE_parse_boot_argn("violin_x925_df_upmig", &raw, sizeof(raw)) ? true : false;
++	violin_x925_df_upmig = violin_x925_v3_sanitize_bool(has, raw, VIOLIN_X925_DF_UPMIG_DEFAULT);
++
++	raw = VIOLIN_X925_V3_ROT_DEFAULT;
++	has = PE_parse_boot_argn("violin_x925_rot", &raw, sizeof(raw)) ? true : false;
++	violin_x925_rot = violin_x925_v3_sanitize_bool(has, raw, VIOLIN_X925_V3_ROT_DEFAULT);
++
++	raw = VIOLIN_X925_V3_ROT_MS_DEFAULT;
++	has = PE_parse_boot_argn("violin_x925_rot_ms", &raw, sizeof(raw)) ? true : false;
++	violin_x925_rot_ms = violin_x925_v3_sanitize_rot_ms(has, raw);
++
++	violin_x925_v3_parsed = true;
++}
++
++static inline uint32_t
++violin_x925_v3_get_eff_policy(void)
++{
++	violin_x925_v3_parse_once();
++	return violin_x925_v3_effective_policy(violin_sched_policy, violin_x925_1t, violin_x925_v3);
++}
++
++static pset_id_t
++sched_edge_default_preferred_pset(sched_bucket_t bucket)
++{
++	uint8_t e_pset = VIOLIN_X925_PSET_ID_INVALID;
++	uint8_t m_pset = VIOLIN_X925_PSET_ID_INVALID;
++	uint8_t p_pset = VIOLIN_X925_PSET_ID_INVALID;
++	for (pset_id_t pset_id = 0; pset_id < sched_num_psets; pset_id++) {
++		processor_set_t pset = pset_array[pset_id];
++		if (pset == PROCESSOR_SET_NULL) {
++			continue;
++		}
++		if (pset->pset_type == PSET_AMP_E && e_pset == VIOLIN_X925_PSET_ID_INVALID) {
++			e_pset = (uint8_t)pset_id;
++		} else if (pset->pset_type == PSET_AMP_M && m_pset == VIOLIN_X925_PSET_ID_INVALID) {
++			m_pset = (uint8_t)pset_id;
++		} else if (pset->pset_type == PSET_AMP_P && p_pset == VIOLIN_X925_PSET_ID_INVALID) {
++			p_pset = (uint8_t)pset_id;
++		}
++	}
++	return (pset_id_t)violin_x925_v3_preferred_pset(
++	    violin_x925_v3_get_eff_policy(), (uint32_t)bucket,
++	    (uint8_t)sched_boot_pset->pset_id, e_pset, m_pset, p_pset);
++}
++
++static processor_set_t
++violin_x925_v3_find_pset_by_type(pset_type_t want_type)
++{
++	for (pset_id_t pid = 0; pid < sched_num_psets; pid++) {
++		processor_set_t ps = pset_array[pid];
++		if (ps != PROCESSOR_SET_NULL && ps->pset_type == want_type) {
++			return ps;
++		}
++	}
++	return PROCESSOR_SET_NULL;
++}
++
++static void
++violin_x925_v3_classify_thread(
++	thread_t thread,
++	int *role_out,
++	int *lat_qos_out,
++	const char **pname_out,
++	bool *is_comp_out)
++{
++	int role = TASK_UNSPECIFIED;
++	int lat_qos = 0;
++	const char *pname = NULL;
++	task_t task = (thread != THREAD_NULL) ? get_threadtask(thread) : TASK_NULL;
++	if (task != TASK_NULL && task != kernel_task) {
++		role = proc_get_effective_task_policy(task, TASK_POLICY_ROLE);
++		lat_qos = proc_get_effective_task_policy(task, TASK_POLICY_LATENCY_QOS);
++		void *bsd = get_bsdtask_info(task);
++		if (bsd != NULL) {
++			pname = proc_name_address(bsd);
++		}
++	}
++	bool comp = violin_x925_v3_is_compositor(role, pname) ||
++	            violin_x925_v3_name_eq(pname, "WindowServer");
++	if (comp && role != TASK_GRAPHICS_SERVER) {
++		role = TASK_GRAPHICS_SERVER;
++	}
++	if (role_out) *role_out = role;
++	if (lat_qos_out) *lat_qos_out = lat_qos;
++	if (pname_out) *pname_out = pname;
++	if (is_comp_out) *is_comp_out = comp;
++}
++
++static inline uint32_t
++violin_x925_v3_get_thread_pm(thread_t thread)
++{
++	uint32_t delta = 0;
++	sched_tick_delta(thread, delta);
++	return violin_x925_v3_thread_cpu_permille(thread->cpu_usage, delta, sched_tick_interval);
++}
++
++static inline bool
++violin_x925_v3_fast_pset_recommended(void)
++{
++	for (pset_id_t pid = 0; pid < sched_num_psets; pid++) {
++		processor_set_t ps = pset_array[pid];
++		if (ps != PROCESSOR_SET_NULL &&
++		    (ps->pset_type == PSET_AMP_M || ps->pset_type == PSET_AMP_P) &&
++		    pset_is_recommended(ps)) {
++			return true;
++		}
++	}
++	return false;
++}
++#endif /* CONFIG_SCHED_EDGE && !SCHED_TEST_HARNESS */
++
+ static void
+ sched_clutch_bucket_group_init(
+ 	sched_clutch_bucket_group_t clutch_bucket_group,
+@@ -1402,7 +1575,11 @@
+ 
+ 	os_atomic_store(&clutch_bucket_group->scbg_timeshare_tick, 0, relaxed);
+ 	os_atomic_store(&clutch_bucket_group->scbg_pri_shift, INT8_MAX, relaxed);
++#if CONFIG_SCHED_EDGE && !SCHED_TEST_HARNESS
++	os_atomic_store(&clutch_bucket_group->scbg_preferred_pset, sched_edge_default_preferred_pset(bucket), relaxed);
++#else
+ 	os_atomic_store(&clutch_bucket_group->scbg_preferred_pset, sched_boot_pset->pset_id, relaxed);
++#endif
+ 	/*
+ 	 * All thread groups should be initialized to be interactive; this allows the newly launched
+ 	 * thread groups to fairly compete with already running thread groups.
+@@ -4905,6 +5082,20 @@
+ 			struct priority_queue_sched_max *steal_queue = &steal_silo->sess_steal_queues[bucket];
+ 			sched_clutch_bucket_t clutch_bucket = priority_queue_max(steal_queue, struct sched_clutch_bucket, scb_stealqlink);
+ 			thread_t thread = priority_queue_max(&clutch_bucket->scb_thread_runq, struct thread, th_clutch_runq_link);
++#if CONFIG_SCHED_EDGE && !SCHED_TEST_HARNESS
++			if (idle_pset->pset_type == PSET_AMP_E && violin_x925_v3 != 0u && thread != THREAD_NULL) {
++				int role = 0, lat_qos = 0;
++				const char *pname = NULL;
++				violin_x925_v3_classify_thread(thread, &role, &lat_qos, &pname, NULL);
++				bool e_prot = violin_x925_v3_is_e_core_protected(role, lat_qos, LATENCY_QOS_TIER_0, pname, (uint32_t)bucket);
++				if (violin_x925_v3_block_e_for_ui(violin_x925_v3_get_eff_policy(), violin_x925_v3,
++				    (uint32_t)idle_pset->pset_type, (uint32_t)bucket, e_prot,
++				    violin_x925_v3_fast_pset_recommended())) {
++					os_atomic_inc(&jinghu_sched_v3_e_block_cnt, relaxed);
++					continue;
++				}
++			}
++#endif
+ 			/* Bias ties in favor of psets earlier in the search order */
+ 			if ((highest_pri_thread == THREAD_NULL) || (thread->sched_pri > highest_pri_thread->sched_pri)) {
+ 				highest_pri_thread = thread;
+@@ -5699,11 +5890,87 @@
+ 		return true;
+ 	}
+ 
++#if CONFIG_SCHED_EDGE && !SCHED_TEST_HARNESS
++	/* Sched V3: Thermal-aware Dual-X925 (cpu8 <-> cpu9) 1T residency rotation on AST_QUANTUM */
++	if (violin_x925_v3 != 0u && violin_x925_rot != 0u &&
++	    (reason & AST_QUANTUM) && processor->processor_set->pset_type == PSET_AMP_P) {
++		bool is_comp = false;
++		violin_x925_v3_classify_thread(thread, NULL, NULL, NULL, &is_comp);
++		processor_set_t p_pset = processor->processor_set;
++		uint64_t p_idle_mask = p_pset->cpu_state_map[PROCESSOR_IDLE] &
++		    p_pset->recommended_bitmask & ~p_pset->perfcontrol_cpu_migration_bitmask;
++		if (violin_x925_v3_p_should_rotate_rc(
++		    violin_x925_v3, violin_x925_rot, violin_x925_rot_ms,
++		    (uint32_t)p_pset->pset_type, processor->cpu_id,
++		    true, (thread->bound_processor != PROCESSOR_NULL || SCHED_CLUTCH_THREAD_PSET_BOUND(thread)),
++		    false, is_comp, violin_x925_v3_get_thread_pm(thread),
++		    thread_tid(thread), recount_thread_time_mach(thread),
++		    p_idle_mask, mach_approximate_time(), &violin_x925_rot_state)) {
++			os_atomic_inc(&jinghu_sched_v3_p_rot_cnt, relaxed);
++			return true;
++		}
++	}
++
++	/* Sched V3: Keep up-migrated 1T DF compute thread on X925 while still busy & P has headroom */
++	bool violin_keep_df_on_p = false;
++	if (violin_x925_v3 != 0u && violin_x925_df_upmig != 0u &&
++	    thread->th_sched_bucket == TH_BUCKET_SHARE_DF &&
++	    preferred_pset->pset_type == PSET_AMP_M &&
++	    processor->processor_set->pset_type == PSET_AMP_P) {
++		int role = 0, lat_qos = 0;
++		const char *pname = NULL;
++		bool is_comp = false;
++		violin_x925_v3_classify_thread(thread, &role, &lat_qos, &pname, &is_comp);
++		bool fg_promo = violin_x925_v3_is_fg_or_ui_promo(role, lat_qos, LATENCY_QOS_TIER_0, pname);
++		processor_set_t p_pset = processor->processor_set;
++		uint32_t p_qhi = os_atomic_load(&p_pset->pset_runnable_depth[TH_BUCKET_SHARE_IN], relaxed);
++		uint32_t p_ddf = os_atomic_load(&p_pset->pset_runnable_depth[TH_BUCKET_SHARE_DF], relaxed);
++		uint32_t p_avail = (uint32_t)pset_available_cpu_count(p_pset);
++		violin_keep_df_on_p = violin_x925_v3_df_should_stay_on_p(
++		    violin_x925_v3_get_eff_policy(), violin_x925_v3, violin_x925_df_upmig,
++		    is_comp, fg_promo, (uint32_t)thread->th_sched_bucket,
++		    (uint32_t)preferred_pset->pset_type, (uint32_t)p_pset->pset_type,
++		    violin_x925_v3_get_thread_pm(thread), p_qhi, p_ddf, p_avail);
++	}
++
++	/* Sched V3: On quantum expiry on M-core, trigger immediate up-migration to idle X925 for heavy 1T DF */
++	if (violin_x925_v3 != 0u && violin_x925_df_upmig != 0u &&
++	    (reason & AST_QUANTUM) &&
++	    thread->th_sched_bucket == TH_BUCKET_SHARE_DF &&
++	    preferred_pset->pset_type == PSET_AMP_M &&
++	    processor->processor_set->pset_type == PSET_AMP_M) {
++		processor_set_t p_pset = violin_x925_v3_find_pset_by_type(PSET_AMP_P);
++		if (p_pset != PROCESSOR_SET_NULL && pset_is_recommended(p_pset)) {
++			sched_clutch_edge m2p = sched_edge_config_get(preferred_pset->pset_id, p_pset->pset_id, TH_BUCKET_SHARE_DF);
++			bool p_idle = (p_pset->cpu_state_map[PROCESSOR_IDLE] & p_pset->recommended_bitmask) != 0ULL;
++			int role = 0, lat_qos = 0;
++			const char *pname = NULL;
++			bool is_comp = false;
++			violin_x925_v3_classify_thread(thread, &role, &lat_qos, &pname, &is_comp);
++			bool fg_promo = violin_x925_v3_is_fg_or_ui_promo(role, lat_qos, LATENCY_QOS_TIER_0, pname);
++			uint32_t p_qhi = os_atomic_load(&p_pset->pset_runnable_depth[TH_BUCKET_SHARE_IN], relaxed);
++			uint32_t p_ddf = os_atomic_load(&p_pset->pset_runnable_depth[TH_BUCKET_SHARE_DF], relaxed);
++			uint32_t p_avail = (uint32_t)pset_available_cpu_count(p_pset);
++			if (violin_x925_v3_df_should_upmigrate(
++			    violin_x925_v3_get_eff_policy(), violin_x925_v3, violin_x925_df_upmig,
++			    is_comp, fg_promo, (uint32_t)thread->th_sched_bucket,
++			    (uint32_t)preferred_pset->pset_type, m2p.sce_migration_allowed,
++			    violin_x925_v3_get_thread_pm(thread), true, false,
++			    p_idle, p_qhi, p_ddf, p_avail)) {
++				return true;
++			}
++		}
++	}
++#endif
++
+ 	/*
+ 	 * Compaction:
+ 	 * If the preferred pset for the thread is now idle, try and migrate the thread to that pset.
+ 	 */
+ 	if ((processor->processor_set != preferred_pset) &&
++#if CONFIG_SCHED_EDGE && !SCHED_TEST_HARNESS
++	    !violin_keep_df_on_p &&
++#endif
+ 	    (sched_edge_pset_load_metric(preferred_pset, thread->th_sched_bucket) == 0)) {
+ 		return true;
+ 	}
+@@ -5714,6 +5981,9 @@
+ 	 * of the preferred type.
+ 	 */
+ 	if ((processor->processor_set->pset_type != preferred_pset->pset_type) &&
++#if CONFIG_SCHED_EDGE && !SCHED_TEST_HARNESS
++	    !violin_keep_df_on_p &&
++#endif
+ 	    pset_type_is_recommended(preferred_pset)) {
+ 		/* Scan for idle pset */
+ 		for (uint32_t pset_id = 0; pset_id < sched_num_psets; pset_id++) {
+@@ -5909,6 +6179,20 @@
+ 	if (edge.sce_migration_allowed == false) {
+ 		return false;
+ 	}
++#if CONFIG_SCHED_EDGE && !SCHED_TEST_HARNESS
++	if (dst_pset->pset_type == PSET_AMP_E && violin_x925_v3 != 0u) {
++		int role = 0, lat_qos = 0;
++		const char *pname = NULL;
++		violin_x925_v3_classify_thread(thread, &role, &lat_qos, &pname, NULL);
++		bool e_prot = violin_x925_v3_is_e_core_protected(role, lat_qos, LATENCY_QOS_TIER_0, pname, (uint32_t)thread->th_sched_bucket);
++		if (violin_x925_v3_block_e_for_ui(violin_x925_v3_get_eff_policy(), violin_x925_v3,
++		    (uint32_t)dst_pset->pset_type, (uint32_t)thread->th_sched_bucket, e_prot,
++		    violin_x925_v3_fast_pset_recommended())) {
++			os_atomic_inc(&jinghu_sched_v3_e_block_cnt, relaxed);
++			return false;
++		}
++	}
++#endif
+ 	uint32_t dst_load = shared_rsrc_thread ? (uint32_t)sched_edge_pset_cluster_shared_rsrc_load(dst_pset, shared_rsrc_type) : sched_edge_pset_load_metric(dst_pset, thread->th_sched_bucket);
+ 	if (dst_load == 0
+ #if CONFIG_SCHED_PERF_ISLANDS
+@@ -6137,6 +6421,40 @@
+ 		goto migrate_candidate_available_check;
+ 	}
+ 
++#if CONFIG_SCHED_EDGE && !SCHED_TEST_HARNESS
++	if (!shared_rsrc_thread && violin_x925_v3 != 0u && violin_x925_df_upmig != 0u &&
++	    thread->th_sched_bucket == TH_BUCKET_SHARE_DF &&
++	    preferred_pset->pset_type == PSET_AMP_M) {
++		processor_set_t p_pset = violin_x925_v3_find_pset_by_type(PSET_AMP_P);
++		if (p_pset != PROCESSOR_SET_NULL && pset_is_recommended(p_pset)) {
++			sched_clutch_edge m2p = sched_edge_config_get(preferred_pset->pset_id, p_pset->pset_id, TH_BUCKET_SHARE_DF);
++			bool p_idle = (p_pset->cpu_state_map[PROCESSOR_IDLE] & p_pset->recommended_bitmask) != 0ULL;
++			bool was_on_p = (thread->last_processor != PROCESSOR_NULL &&
++			    thread->last_processor->processor_set->pset_type == PSET_AMP_P);
++			bool exp_on_m = ((*options_inout & SCHED_CSW) != 0) &&
++			    (thread->last_processor != PROCESSOR_NULL &&
++			    thread->last_processor->processor_set->pset_type == PSET_AMP_M);
++			int role = 0, lat_qos = 0;
++			const char *pname = NULL;
++			bool is_comp = false;
++			violin_x925_v3_classify_thread(thread, &role, &lat_qos, &pname, &is_comp);
++			bool fg_promo = violin_x925_v3_is_fg_or_ui_promo(role, lat_qos, LATENCY_QOS_TIER_0, pname);
++			uint32_t p_qhi = os_atomic_load(&p_pset->pset_runnable_depth[TH_BUCKET_SHARE_IN], relaxed);
++			uint32_t p_ddf = os_atomic_load(&p_pset->pset_runnable_depth[TH_BUCKET_SHARE_DF], relaxed);
++			uint32_t p_avail = (uint32_t)pset_available_cpu_count(p_pset);
++			if (violin_x925_v3_df_should_upmigrate(
++			    violin_x925_v3_get_eff_policy(), violin_x925_v3, violin_x925_df_upmig,
++			    is_comp, fg_promo, (uint32_t)thread->th_sched_bucket,
++			    (uint32_t)preferred_pset->pset_type, m2p.sce_migration_allowed,
++			    violin_x925_v3_get_thread_pm(thread), exp_on_m, was_on_p,
++			    p_idle, p_qhi, p_ddf, p_avail)) {
++				selected_pset = p_pset;
++				os_atomic_inc(&jinghu_sched_v3_df_upmig_cnt, relaxed);
++				goto migrate_candidate_available_check;
++			}
++		}
++	}
++#endif
+ 	uint32_t preferred_pset_load = shared_rsrc_thread ? (uint32_t)sched_edge_pset_cluster_shared_rsrc_load(preferred_pset, shared_rsrc_type) : sched_edge_pset_load_metric(preferred_pset, thread->th_sched_bucket);
+ 	if (preferred_pset_load == 0) {
+ 		goto migrate_candidate_available_check;
+@@ -6220,6 +6538,27 @@
+ 	 */
+ 	chosen_pset = sched_edge_migrate_candidate(preferred_pset, thread, pset, true, &processor, options_inout);
+ 	if (chosen_pset) {
++#if CONFIG_SCHED_EDGE && !SCHED_TEST_HARNESS
++		if (violin_x925_v3 != 0u) {
++			uint64_t idle_mask = chosen_pset->cpu_state_map[PROCESSOR_IDLE] &
++			    chosen_pset->recommended_bitmask & ~chosen_pset->perfcontrol_cpu_migration_bitmask;
++			int cur_hint = (processor != PROCESSOR_NULL) ? processor->cpu_id : -1;
++			if (chosen_pset->pset_type == PSET_AMP_E) {
++				int e_hint = violin_x925_v3_choose_e_idle_hint(violin_x925_v3, (uint32_t)chosen_pset->pset_type, idle_mask, cur_hint);
++				if (e_hint >= 0 && e_hint < MAX_CPUS && processor_array[e_hint] != PROCESSOR_NULL) {
++					processor = processor_array[e_hint];
++					os_atomic_inc(&jinghu_sched_v3_a725l_hints, relaxed);
++				}
++			} else if (chosen_pset->pset_type == PSET_AMP_P && violin_x925_rot != 0u) {
++				int p_hint = violin_x925_v3_choose_p_rot_hint(violin_x925_v3, violin_x925_rot,
++				    (uint32_t)chosen_pset->pset_type, idle_mask, cur_hint,
++				    mach_approximate_time(), &violin_x925_rot_state);
++				if (p_hint >= 0 && p_hint < MAX_CPUS && processor_array[p_hint] != PROCESSOR_NULL) {
++					processor = processor_array[p_hint];
++				}
++			}
++		}
++#endif
+ 		chosen_processor = choose_processor(chosen_pset, processor, thread, options_inout);
+ 	}
+ 	return chosen_processor;
+@@ -6473,6 +6812,29 @@
+  * Callback routine from the platform layer once all CPUs/psets have been initialized. This
+  * provides an opportunity for the edge scheduler to initialize all the edge parameters.
+  */
++#if CONFIG_SCHED_EDGE && !SCHED_TEST_HARNESS
++static bool
++violin_x925_v3_xnu_edge_get(void *ctx, uint32_t src, uint32_t dst, uint32_t bucket, violin_x925_edge_t *out)
++{
++	(void)ctx;
++	if (out == NULL || src >= (uint32_t)sched_num_psets || dst >= (uint32_t)sched_num_psets ||
++	    bucket >= (uint32_t)TH_BUCKET_SCHED_MAX) {
++		return false;
++	}
++	if (src == dst) {
++		out->migration_weight = 0u;
++		out->migration_allowed = 1u;
++		out->steal_allowed = 1u;
++		return true;
++	}
++	sched_clutch_edge e = sched_edge_config_get((pset_id_t)src, (pset_id_t)dst, (sched_bucket_t)bucket);
++	out->migration_weight = (uint32_t)e.sce_migration_weight;
++	out->migration_allowed = e.sce_migration_allowed ? 1u : 0u;
++	out->steal_allowed = e.sce_steal_allowed ? 1u : 0u;
++	return true;
++}
++#endif
++
+ static void
+ sched_edge_cpu_init_completed(void)
+ {
+@@ -6561,6 +6923,18 @@
+ 			for (sched_bucket_t bucket = 0; bucket < TH_BUCKET_SCHED_MAX; bucket++) {
+ 				/* Set tunables for an edge based on the pset types at either ends of it */
+ 				sched_clutch_edge edge_config = edge_config_defaults[src_pset->pset_type][dst_pset->pset_type];
++#if CONFIG_SCHED_EDGE && !SCHED_TEST_HARNESS
++				violin_x925_edge_t vspec;
++				if (violin_x925_v3_edge_entry(violin_x925_v3_get_eff_policy(), violin_x925_v3,
++				    (uint32_t)bucket, (uint32_t)src_pset->pset_type, (uint32_t)dst_pset->pset_type,
++				    (uint32_t)dst_pset_id, &vspec)) {
++					edge_config = (sched_clutch_edge){
++					    .sce_migration_weight = vspec.migration_weight,
++					    .sce_migration_allowed = vspec.migration_allowed,
++					    .sce_steal_allowed = vspec.steal_allowed,
++					};
++				}
++#endif
+ #if HAS_MCORE && CONFIG_SCHED_PERF_ISLANDS
+ 				if ((src_pset->pset_type == PSET_AMP_M) && (dst_pset->pset_type == PSET_AMP_M)) {
+ 					if (bucket == TH_BUCKET_SHARE_BG) {
+@@ -6598,6 +6972,31 @@
+ #if DEVELOPMENT || DEBUG
+ 	assert(sched_edge_config_verify());
+ #endif /* DEVELOPMENT || DEBUG */
++#if CONFIG_SCHED_EDGE && !SCHED_TEST_HARNESS
++	{
++		uint64_t e_mask = 0ULL, m_mask = 0ULL, p_mask = 0ULL;
++		uint8_t ptypes[VIOLIN_X925_MAX_PSETS] = {0};
++		uint8_t prefs[VIOLIN_X925_BUCKET_MAX] = {0};
++		for (pset_id_t pid = 0; pid < sched_num_psets && pid < VIOLIN_X925_MAX_PSETS; pid++) {
++			processor_set_t ps = pset_for_id(pid);
++			ptypes[pid] = (uint8_t)ps->pset_type;
++			if (ps->pset_type == PSET_AMP_E) e_mask |= ps->cpu_bitmask;
++			else if (ps->pset_type == PSET_AMP_M) m_mask |= ps->cpu_bitmask;
++			else if (ps->pset_type == PSET_AMP_P) p_mask |= ps->cpu_bitmask;
++		}
++		for (uint32_t b = 0; b < VIOLIN_X925_BUCKET_MAX; b++) {
++			prefs[b] = (uint8_t)sched_edge_default_preferred_pset((sched_bucket_t)b);
++		}
++		uint32_t eff = violin_x925_v3_get_eff_policy();
++		uint32_t vs = violin_x925_v3_verify_strictness((uint32_t)sched_num_psets, violin_x925_v3_xnu_edge_get, NULL);
++		uint32_t vt = violin_x925_v3_verify_transitive((uint32_t)sched_num_psets, violin_x925_v3_xnu_edge_get, NULL);
++		uint32_t vi = violin_x925_v3_verify_isolation(eff, (uint32_t)sched_num_psets, ptypes, prefs, violin_x925_v3_xnu_edge_get, NULL);
++		printf("[JINGHU_SCHED_V3] req=%u eff=%u v3=%u upmig=%u rot=%u/%ums psets=%u E=0x%llx M=0x%llx P=0x%llx pref=(%u,%u,%u,%u,%u,%u) verify=(s=%u,t=%u,i=%u)\n",
++		    violin_sched_policy, eff, violin_x925_v3, violin_x925_df_upmig, violin_x925_rot, violin_x925_rot_ms,
++		    (unsigned)sched_num_psets, (unsigned long long)e_mask, (unsigned long long)m_mask, (unsigned long long)p_mask,
++		    prefs[0], prefs[1], prefs[2], prefs[3], prefs[4], prefs[5], vs, vt, vi);
++	}
++#endif
+ 	splx(s);
+ }
+ 

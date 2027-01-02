@@ -68,6 +68,20 @@ extern volatile uint64_t jinghu_dpu_tbu_misses __attribute__((weak_import));
 extern volatile uint64_t jinghu_dpu_tbu_skips __attribute__((weak_import));
 extern volatile uint64_t jinghu_dpu_tbu_coalesced __attribute__((weak_import));
 extern volatile uint64_t jinghu_dpu_vsync_guards __attribute__((weak_import));
+extern volatile uint64_t jinghu_sched_v3_df_upmig_cnt __attribute__((weak_import));
+extern volatile uint64_t jinghu_sched_v3_e_block_cnt __attribute__((weak_import));
+extern volatile uint64_t jinghu_sched_v3_a725l_hints __attribute__((weak_import));
+extern volatile uint64_t jinghu_sched_v3_p_rot_cnt __attribute__((weak_import));
+extern volatile uint64_t jinghu_vm_unnest_prot_skips __attribute__((weak_import));
+extern volatile uint64_t jinghu_vm_unnest_beh_skips __attribute__((weak_import));
+extern volatile uint64_t jinghu_vm_unnest_inh_skips __attribute__((weak_import));
+extern volatile uint64_t jinghu_dl_v3_ok __attribute__((weak_import));
+extern volatile uint64_t jinghu_dl_v3_late __attribute__((weak_import));
+extern volatile uint64_t jinghu_dl_v3_miss __attribute__((weak_import));
+extern volatile uint64_t jinghu_dl_v3_hw_used __attribute__((weak_import));
+extern volatile uint32_t jinghu_dl_v3_min_margin_us __attribute__((weak_import));
+extern volatile uint32_t jinghu_dl_v3_period_us __attribute__((weak_import));
+extern volatile uint32_t jinghu_dl_v3_urgency __attribute__((weak_import));
 extern volatile uint32_t jinghu_dpu_tbu_faults __attribute__((weak_import));
 extern volatile uint32_t jinghu_dpu_tbu_fault_dbg __attribute__((weak_import));
 extern volatile uint32_t jinghu_dpu_tbu_fault_st __attribute__((weak_import));
@@ -590,6 +604,8 @@ static void jinghuDvfsGovWorker(void *, wait_result_t)
     uint32_t emaCluster[4] = { 0u, 0u, 0u, 0u };
     uint32_t emaGpuPm = 0u;
     uint64_t touchBoostUntilNs = 0ULL;
+    uint64_t dlBoostUntilNs = 0ULL;
+    uint32_t dlBoostLevel = 0u;
     uint64_t lastTsensNs = 0ULL;
     uint64_t lastTelemetryNs = 0ULL;
     uint32_t lastRegime = kPmRegUiActive;
@@ -629,6 +645,20 @@ static void jinghuDvfsGovWorker(void *, wait_result_t)
         if (realTouch) {
             /* Crisp 450 ms UI interactive boost (instead of old 2.5s full-turbo + 2.0s Tier 1!) */
             touchBoostUntilNs = nowNs + 450000000ULL;
+        }
+        const uint32_t dlUrg = (&jinghu_dl_v3_urgency != nullptr)
+            ? __atomic_exchange_n(&jinghu_dl_v3_urgency, 0u, __ATOMIC_ACQ_REL) : 0u;
+        if (dlUrg >= 2u) {
+            dlBoostUntilNs = nowNs + 250000000ULL;
+            dlBoostLevel = 2u;
+        } else if (dlUrg == 1u) {
+            if (nowNs >= dlBoostUntilNs || dlBoostLevel < 2u) {
+                dlBoostUntilNs = nowNs + 160000000ULL;
+                dlBoostLevel = 1u;
+            }
+        }
+        if (nowNs >= dlBoostUntilNs) {
+            dlBoostLevel = 0u;
         }
 
         /* 1. Sample exact 10-core per-cluster real CPU busy (0..1000 pm) via XNU recount */
@@ -692,15 +722,18 @@ static void jinghuDvfsGovWorker(void *, wait_result_t)
         const int32_t socC = gPmSocMaxC;
         const int32_t battC10 = (&xring_batt_temp_c10 != nullptr) ? xring_batt_temp_c10 : 280;
 
-        /* 4. Classify PM V10 Regime */
+        /* 4. Classify PM V10 Regime (with Schmitt-trigger hysteresis to prevent 30Hz reg=5 ping-pong) */
         const bool screenOff = (__atomic_load_n(&gDisplayBlanked, __ATOMIC_ACQUIRE) != 0u);
         const bool touchBoost = (!screenOff) && (nowNs < touchBoostUntilNs);
+        const bool dlBoost = (!screenOff) && (nowNs < dlBoostUntilNs);
         uint32_t regime = kPmRegStaticIdle;
+        const bool stayGpuCompute = (lastRegime == kPmRegGpuCompute) && (emaGpuPm >= 200u);
+        const bool enterGpuCompute = (emaGpuPm >= 320u) || (rawGpuPm >= 280u && emaGpuPm >= 260u);
         if (screenOff) {
             regime = kPmRegScreenOff;
-        } else if (emaGpuPm >= 280u) {
+        } else if (enterGpuCompute || stayGpuCompute) {
             regime = kPmRegGpuCompute;
-        } else if (touchBoost || (emaGpuPm >= 140u && dFrames > 0ULL)) {
+        } else if (touchBoost || dlBoost || (emaGpuPm >= 140u && dFrames > 0ULL)) {
             regime = kPmRegUiActive;
         } else if (maxCpuBusy >= 260u) {
             regime = (activeClusters >= 2u) ? kPmRegPureCpuMc : kPmRegPureCpu1T;
@@ -748,7 +781,7 @@ static void jinghuDvfsGovWorker(void *, wait_result_t)
                 gFloor = 672u;
                 wantMaliPwroffActive = true;
             } else if (regime == kPmRegUiActive) {
-                gFloor = 442u;
+                gFloor = (dlBoost && dlBoostLevel >= 2u) ? 672u : 442u;
                 wantMaliPwroffActive = true;
             }
             const uint32_t curG = gVotedGpu ? gVotedGpu : 334u;
@@ -763,7 +796,7 @@ static void jinghuDvfsGovWorker(void *, wait_result_t)
             } else if (regime == kPmRegPureCpu1T) {
                 wantDdr = (maxCpuBusy >= 750u) ? 6400u : 4200u;
             } else if (regime == kPmRegUiActive) {
-                wantDdr = (emaGpuPm >= 200u || maxCpuBusy >= 500u) ? 6400u : 4200u;
+                wantDdr = (emaGpuPm >= 200u || maxCpuBusy >= 500u || (dlBoost && dlBoostLevel >= 2u)) ? 6400u : 4200u;
             } else {
                 /* STATIC_IDLE: drop to true low-power LPDDR5T (1672 if scanning out, 836 if quiet!) */
                 wantDdr = (dFrames > 0ULL) ? 1672u : 836u;
@@ -798,11 +831,15 @@ static void jinghuDvfsGovWorker(void *, wait_result_t)
         }
 
         const bool regChanged = (regime != lastRegime);
+        bool doTransitionLog = false;
         if (regChanged) {
             lastRegime = regime;
-            if (transitionLogs < 24u) transitionLogs++;
+            if (transitionLogs < 24u) {
+                transitionLogs++;
+                doTransitionLog = true;
+            }
         }
-        commitDvfsDomains(wantCpu, wantGpu, wantDdr, ddrMax, regime, false, regChanged && transitionLogs <= 24u);
+        commitDvfsDomains(wantCpu, wantGpu, wantDdr, ddrMax, regime, false, doTransitionLog);
 
         if (!screenOff && (lastTelemetryNs == 0ULL || (nowNs - lastTelemetryNs) >= 5000000000ULL)) {
             lastTelemetryNs = nowNs;
@@ -1344,6 +1381,34 @@ static void publishPerfPropsToBacklight()
              static_cast<unsigned long long>(mPwroff), gActiveDvfsTier);
     gOledBacklight->setProperty("jinghu-dpu-ro", gDpuRoStr);
     gOledBacklight->setProperty("jinghu-perf-diag", buf);
+    {
+        static uint32_t lastDlMinMarginUs = 0u;
+        char xbuf[256] = {};
+        const uint64_t upm = (&jinghu_sched_v3_df_upmig_cnt != nullptr) ? jinghu_sched_v3_df_upmig_cnt : 0ULL;
+        const uint64_t ebk = (&jinghu_sched_v3_e_block_cnt != nullptr) ? jinghu_sched_v3_e_block_cnt : 0ULL;
+        const uint64_t a7l = (&jinghu_sched_v3_a725l_hints != nullptr) ? jinghu_sched_v3_a725l_hints : 0ULL;
+        const uint64_t rot = (&jinghu_sched_v3_p_rot_cnt != nullptr) ? jinghu_sched_v3_p_rot_cnt : 0ULL;
+        const uint64_t up  = (&jinghu_vm_unnest_prot_skips != nullptr) ? jinghu_vm_unnest_prot_skips : 0ULL;
+        const uint64_t ub  = (&jinghu_vm_unnest_beh_skips != nullptr) ? jinghu_vm_unnest_beh_skips : 0ULL;
+        const uint64_t ui  = (&jinghu_vm_unnest_inh_skips != nullptr) ? jinghu_vm_unnest_inh_skips : 0ULL;
+        const uint64_t dok = (&jinghu_dl_v3_ok != nullptr) ? jinghu_dl_v3_ok : 0ULL;
+        const uint64_t dlt = (&jinghu_dl_v3_late != nullptr) ? jinghu_dl_v3_late : 0ULL;
+        const uint64_t dms = (&jinghu_dl_v3_miss != nullptr) ? jinghu_dl_v3_miss : 0ULL;
+        const uint64_t dhw = (&jinghu_dl_v3_hw_used != nullptr) ? jinghu_dl_v3_hw_used : 0ULL;
+        const uint32_t dmin = (&jinghu_dl_v3_min_margin_us != nullptr)
+            ? __atomic_exchange_n(&jinghu_dl_v3_min_margin_us, 0u, __ATOMIC_ACQ_REL) : 0u;
+        if (dmin > 0u) lastDlMinMarginUs = dmin;
+        const uint32_t dper = (&jinghu_dl_v3_period_us != nullptr) ? jinghu_dl_v3_period_us : 0u;
+        snprintf(xbuf, sizeof(xbuf), "v3(up=%llu,eb=%llu,a7l=%llu,rot=%llu) unnest(p=%llu,b=%llu,i=%llu) dl=v3(%llu/%llu/%llu,hw=%llu,m=%u,p=%u)",
+                 static_cast<unsigned long long>(upm), static_cast<unsigned long long>(ebk),
+                 static_cast<unsigned long long>(a7l), static_cast<unsigned long long>(rot),
+                 static_cast<unsigned long long>(up), static_cast<unsigned long long>(ub),
+                 static_cast<unsigned long long>(ui),
+                 static_cast<unsigned long long>(dok), static_cast<unsigned long long>(dlt),
+                 static_cast<unsigned long long>(dms), static_cast<unsigned long long>(dhw),
+                 lastDlMinMarginUs, dper);
+        gOledBacklight->setProperty("jinghu-xnu-v3", xbuf);
+    }
     if (&jinghu_stylus_diag_str != nullptr && jinghu_stylus_diag_str[0] != '\0') {
         gOledBacklight->setProperty("jinghu-stylus-diag", jinghu_stylus_diag_str);
     }

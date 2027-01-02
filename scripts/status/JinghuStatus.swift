@@ -802,6 +802,8 @@ private struct TelemetrySnapshot {
     var brightnessPct: Int = 50
     // DVFS & CPU/GPU/DDR
     var dvfsTier: Int = 1
+    var pmRegime: Int = 1
+    var socTempC: Int = 0
     var cpuMhz: [Int] = [1411, 1536, 2083, 2592]
     var gpuMhz: Int = 806
     var ddrMbps: Int = 6400
@@ -809,6 +811,22 @@ private struct TelemetrySnapshot {
     var perfLevels: Int = 3
     var loadAvg: (Double, Double, Double) = (0, 0, 0)
     var uptimeStr: String = "--"
+    // XNU Sched V3 + VmUnnest V2 + 120Hz VSYNC Deadline V3
+    var xnuV3Raw: String = ""
+    var schedUpMig: UInt64 = 0
+    var schedEBlock: UInt64 = 0
+    var schedPRot: UInt64 = 0
+    var dlOk: UInt64 = 0
+    var dlLate: UInt64 = 0
+    var dlMiss: UInt64 = 0
+    var dlHwUsed: UInt64 = 0
+    var dlMinMarginUs: Int = 0
+    var dlPeriodUs: Int = 0
+    // Bluetooth v2.7g-heal
+    var btStatusRaw: String = ""
+    var btReady: Bool = false
+    var btRecoveries: Int = 0
+    var btBdAddr: String = ""
     // Mali GPU
     var metalName: String = "ARM Immortalis-G925 MC16"
     var maliTpc: Int = 1
@@ -887,11 +905,23 @@ private final class TelemetryCollector {
             s.metalMaxWorkingSetMB = Int(dev.recommendedMaxWorkingSetSize / (1024 * 1024))
         }
 
-        // Parse jinghu-perf-diag from backlight IOService
+        // Parse jinghu-perf-diag and jinghu-xnu-v3 from backlight IOService
         let blProps = readIORegProperties(className: "AppleARMBacklight")
         if let diag = blProps["jinghu-perf-diag"] as? String {
             s.perfDiagRaw = diag
             parsePerfDiag(diag, into: &s)
+        }
+        if let xv3 = blProps["jinghu-xnu-v3"] as? String {
+            s.xnuV3Raw = xv3
+            parseXnuV3(xv3, into: &s)
+        }
+        if let btRaw = readSysctlString("kern.jinghu_bt_status") {
+            s.btStatusRaw = btRaw
+            s.btReady = btRaw.contains("stage=READY")
+            s.btRecoveries = extractInt(btRaw, pattern: #"rec=(\d+)"#) ?? 0
+            if let r = btRaw.range(of: #"bd=([0-9A-Fa-f:]+)"#, options: .regularExpression) {
+                s.btBdAddr = String(btRaw[r].dropFirst(3))
+            }
         }
         if let dispParams = blProps["IODisplayParameters"] as? [String: Any],
            let br = dispParams["brightness"] as? [String: Any],
@@ -971,6 +1001,23 @@ private final class TelemetryCollector {
         snap.touchClkKhz = extractInt(s, pattern: #"tch=(\d+)/"#) ?? 0
         let tier = extractInt(s, pattern: #"t=(\d+)"#) ?? 1
         snap.dvfsTier = tier
+        if let re = try? NSRegularExpression(pattern: #"pm=R(\d+)/c(\d+),(\d+),(\d+),(\d+)/g(\d+)/d(\d+)/u\d+,\d+/s(\d+)C"#),
+           let m = re.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)),
+           m.numberOfRanges >= 9 {
+            func g(_ idx: Int) -> Int? {
+                guard let r = Range(m.range(at: idx), in: s) else { return nil }
+                return Int(s[r])
+            }
+            if let reg = g(1), let c0 = g(2), let c1 = g(3), let c2 = g(4), let c3 = g(5),
+               let gpu = g(6), let ddr = g(7), let soc = g(8) {
+                snap.pmRegime = reg
+                snap.cpuMhz = [c0, c1, c2, c3]
+                snap.gpuMhz = gpu
+                snap.ddrMbps = ddr
+                snap.socTempC = soc
+                return
+            }
+        }
         switch tier {
         case 0:
             snap.cpuMhz = [1037, 1200, 1344, 1891]
@@ -984,6 +1031,26 @@ private final class TelemetryCollector {
             snap.cpuMhz = [1411, 1536, 2083, 2592]
             snap.gpuMhz = 806
             snap.ddrMbps = 6400
+        }
+    }
+
+    private func parseXnuV3(_ s: String, into snap: inout TelemetrySnapshot) {
+        snap.schedUpMig = UInt64(extractInt(s, pattern: #"up=(\d+)"#) ?? 0)
+        snap.schedEBlock = UInt64(extractInt(s, pattern: #"eb=(\d+)"#) ?? 0)
+        snap.schedPRot = UInt64(extractInt(s, pattern: #"rot=(\d+)"#) ?? 0)
+        if let re = try? NSRegularExpression(pattern: #"dl=v3\((\d+)/(\d+)/(\d+),hw=(\d+),m=(\d+),p=(\d+)\)"#),
+           let m = re.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)),
+           m.numberOfRanges >= 7 {
+            func g(_ idx: Int) -> Int {
+                guard let r = Range(m.range(at: idx), in: s) else { return 0 }
+                return Int(s[r]) ?? 0
+            }
+            snap.dlOk = UInt64(g(1))
+            snap.dlLate = UInt64(g(2))
+            snap.dlMiss = UInt64(g(3))
+            snap.dlHwUsed = UInt64(g(4))
+            snap.dlMinMarginUs = g(5)
+            snap.dlPeriodUs = g(6)
         }
     }
 
@@ -1157,6 +1224,57 @@ private final class TelemetryCollector {
             summary: storageSummary,
             detail: storageDetail,
             level: st.canExpand ? .warn : .ok
+        ))
+
+        // 15. Bluetooth 5.4 (MT6639 v2.7g-heal)
+        let btSummary: String
+        let btDetail: String
+        let btLevel: CheckLevel
+        if s.btStatusRaw.isEmpty {
+            btSummary = "内核蓝牙诊断接口待更新"
+            btDetail = "升级至 v1.0.13+ 内核后启用休眠自愈与一键热恢复"
+            btLevel = .warn
+        } else if s.btReady {
+            let healTag = s.btStatusRaw.contains("v2.7g-heal") ? "v2.7g 休眠自愈" : "UART3 4Mbps"
+            btSummary = "MT6639 就绪 · \(healTag) · 已自愈 \(s.btRecoveries) 次"
+            btDetail = "BD \(s.btBdAddr.isEmpty ? "已就绪" : s.btBdAddr) · 异常可从菜单栏/焦点笔页一键热恢复（不断 Wi-Fi）"
+            btLevel = .ok
+        } else {
+            btSummary = "蓝牙恢复中或待唤醒"
+            btDetail = String(s.btStatusRaw.prefix(74))
+            btLevel = .warn
+        }
+        items.append(SubsystemItem(
+            icon: "wave.3.right.circle.fill",
+            title: "蓝牙 5.4 (MT6639 · 休眠自愈)",
+            summary: btSummary,
+            detail: btDetail,
+            level: btLevel
+        ))
+
+        // 16. 120Hz VSYNC Frame Deadline V3 & XNU Sched V3
+        let dlTotal = s.dlOk &+ s.dlLate &+ s.dlMiss
+        let dlSummary: String
+        let dlDetail: String
+        if dlTotal > 0 {
+            let onTimePct = Double(s.dlOk) * 100.0 / Double(dlTotal)
+            let hzStr = s.dlPeriodUs > 0 ? String(format: "%.1fHz", 1_000_000.0 / Double(s.dlPeriodUs)) : "120Hz"
+            dlSummary = String(format: "VSYNC 准时 %.1f%% (%llu/%llu/%llu) · 裕量 %dµs @ %@",
+                               onTimePct, s.dlOk, s.dlLate, s.dlMiss, s.dlMinMarginUs, hzStr)
+            dlDetail = "Sched V3 升迁 \(s.schedUpMig) · E核隔离 \(s.schedEBlock) · X925轮转 \(s.schedPRot) · SoC \(s.socTempC > 0 ? "\(s.socTempC)°C" : "--")"
+        } else if !s.xnuV3Raw.isEmpty {
+            dlSummary = "XNU Sched V3 & VmUnnest V2 运行中"
+            dlDetail = "升迁 \(s.schedUpMig) · E核隔离 \(s.schedEBlock) · X925轮转 \(s.schedPRot) · 120Hz 时限就绪"
+        } else {
+            dlSummary = "等待 120Hz VSYNC 帧时限采样…"
+            dlDetail = "DPU ONL0 硬件 VSYNC 闭环 + PM V10 帧时限加速"
+        }
+        items.append(SubsystemItem(
+            icon: "gauge.with.dots.needle.67percent",
+            title: "120Hz 帧时限 V3 & XNU Sched V3",
+            summary: dlSummary,
+            detail: dlDetail,
+            level: (s.dlMiss == 0 || dlTotal == 0 || Double(s.dlMiss) / Double(max(1, dlTotal)) < 0.05) ? .ok : .warn
         ))
 
         return items
@@ -1984,6 +2102,7 @@ private final class DashboardWindowController: NSWindowController, NSWindowDeleg
     var onExportReport: (() -> Void)?
     var onToggleKeepAwake: (() -> Void)?
     var onExpandStorage: (() -> Void)?
+    var onHotRecoverBluetooth: (() -> Void)?
     var isKeepAwakeOn: (() -> Bool)?
 
     init() {
@@ -2046,7 +2165,7 @@ private final class DashboardWindowController: NSWindowController, NSWindowDeleg
         tabView.autoresizingMask = [.width, .height]
 
         let t1 = NSTabViewItem(identifier: "overview")
-        t1.label = "硬件体检 (14项)"
+        t1.label = "硬件体检 (16项)"
         t1.view = buildOverviewTab()
         tabView.addTabViewItem(t1)
 
@@ -2434,21 +2553,22 @@ private final class DashboardWindowController: NSWindowController, NSWindowDeleg
         let btns: [(String, Selector)] = [
             ("一键连接笔", #selector(penConnect)),
             ("重新扫描", #selector(penRescan)),
-            ("安全配对(1812)", #selector(penForcePair)),
-            ("断开连接", #selector(penDisconnect)),
-            ("磁吸唤醒(8s)", #selector(penDockWake)),
+            ("安全配对", #selector(penForcePair)),
+            ("断开", #selector(penDisconnect)),
+            ("磁吸唤醒", #selector(penDockWake)),
             ("磁吸充电", #selector(penDockCharge)),
-            ("停止充电", #selector(penDockStop))
+            ("停充", #selector(penDockStop)),
+            ("热恢复蓝牙", #selector(handleHotRecoverBt))
         ]
         var bx: CGFloat = 16
         for (label, sel) in btns {
             let b = NSButton(title: label, target: self, action: sel)
             b.bezelStyle = .rounded
             b.sizeToFit()
-            let w = max(92, b.frame.width + 12)
+            let w = max(72, b.frame.width + 8)
             b.frame = NSRect(x: bx, y: 372, width: w, height: 32)
             v.addSubview(b)
-            bx += w + 8
+            bx += w + 6
         }
 
         let diagBox = NSView(frame: NSRect(x: 16, y: 206, width: 788, height: 152))
@@ -2499,6 +2619,7 @@ private final class DashboardWindowController: NSWindowController, NSWindowDeleg
     @objc private func penDockWake()   { penController?.setDockTxMode(1, desc: "8秒唤醒脉冲"); refreshPenUI() }
     @objc private func penDockCharge() { penController?.setDockTxMode(2, desc: "安全磁吸充电"); refreshPenUI() }
     @objc private func penDockStop()   { penController?.setDockTxMode(0, desc: "停止无线发射"); refreshPenUI() }
+    @objc private func handleHotRecoverBt() { onHotRecoverBluetooth?() }
 
     private func buildOverviewTab() -> NSView {
         let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 820, height: 510))
@@ -2684,12 +2805,19 @@ private final class DashboardWindowController: NSWindowController, NSWindowDeleg
         chartMem.push(s.memPct, label: String(format: "%.1f / %.2f GB", s.memUsedGB, s.memTotalGB))
         refreshStorageButton(info: s.storageInfo)
 
+        let socStr = s.socTempC > 0 ? " | SoC \(s.socTempC) °C" : ""
+        let dlLine = (s.dlOk &+ s.dlLate &+ s.dlMiss) > 0
+            ? "120Hz VSYNC  : 准时 \(s.dlOk) / 逼近 \(s.dlLate) / 丢帧 \(s.dlMiss) (HW=\(s.dlHwUsed), 裕量 \(s.dlMinMarginUs) µs, 周期 \(s.dlPeriodUs) µs) | SchedV3 up=\(s.schedUpMig) eb=\(s.schedEBlock)"
+            : "XNU Sched V3 : up=\(s.schedUpMig) eb=\(s.schedEBlock) rot=\(s.schedPRot) | 蓝牙 \(s.btReady ? "READY" : "待机") (自愈 \(s.btRecoveries) 次)"
+        let btShort = s.btStatusRaw.isEmpty ? "未读取" : (s.btReady ? "READY (自愈 \(s.btRecoveries) 次)" : "恢复中/待唤醒")
+        telemetryText.font = NSFont.monospacedSystemFont(ofSize: 11.4, weight: .regular)
         telemetryText.stringValue = """
-        SoC 集群频率 : A520 \(s.cpuMhz[0]) MHz | A725L \(s.cpuMhz[1]) MHz | A725H \(s.cpuMhz[2]) MHz | X925 \(s.cpuMhz[3]) MHz  (DVFS Tier \(s.dvfsTier))
-        GPU & 内存   : Immortalis-G925 @ \(s.gpuMhz) MHz | LPDDR5T @ \(s.ddrMbps) MT/s | Mali Drain Cap = \(s.maliDrainUs) µs
-        显示与硬解   : DPU RCH9 TBU 翻帧 \(s.tbuFlips) (故障 \(s.tbuFaults)) | VC9000D 硬解 \(s.vdecOkFrames) 帧 (\(s.vdecHwOn ? "上电 \(s.vdecClkMhz)MHz" : "自动休眠 0MHz"))
-        电池与快充   : \(s.battSoc)% | \(String(format: "%.3f", Double(s.battMv)/1000.0)) V | \(s.battMa >= 0 ? "+" : "")\(s.battMa) mA | \(String(format: "%+.2f", s.battWatts)) W | 电池温度 \(String(format: "%.1f", s.battTempC)) °C
-        网络与负载   : IP \(s.wifiIp ?? "未连接") | ↓ \(String(format: "%.1f", s.netRxKBps)) KB/s  ↑ \(String(format: "%.1f", s.netTxKBps)) KB/s | Load \(String(format: "%.2f %.2f %.2f", s.loadAvg.0, s.loadAvg.1, s.loadAvg.2))
+        SoC 集群频率 : A520 \(s.cpuMhz[0]) | A725L \(s.cpuMhz[1]) | A725H \(s.cpuMhz[2]) | X925 \(s.cpuMhz[3]) MHz (PM R\(s.pmRegime)/T\(s.dvfsTier))\(socStr)
+        GPU & 内存   : Immortalis-G925 @ \(s.gpuMhz) MHz | LPDDR5T @ \(s.ddrMbps) MT/s | Mali Drain = \(s.maliDrainUs) µs
+        显示与硬解   : DPU RCH9 TBU \(s.tbuFlips) 帧 (跳过 \(s.tbuSkips), 故障 \(s.tbuFaults)) | VC9000D \(s.vdecOkFrames) 帧 (\(s.vdecHwOn ? "\(s.vdecClkMhz)MHz" : "0MHz"))
+        \(dlLine)
+        电池与快充   : \(s.battSoc)% | \(String(format: "%.3f", Double(s.battMv)/1000.0)) V | \(s.battMa >= 0 ? "+" : "")\(s.battMa) mA | \(String(format: "%+.2f", s.battWatts)) W | 电池 \(String(format: "%.1f", s.battTempC)) °C
+        网络与蓝牙   : IP \(s.wifiIp ?? "未连接") | ↓ \(String(format: "%.1f", s.netRxKBps)) ↑ \(String(format: "%.1f", s.netTxKBps)) KB/s | 蓝牙 \(btShort) | Load \(String(format: "%.2f", s.loadAvg.0))
         """
         refreshPenUI()
     }
@@ -2933,6 +3061,9 @@ private final class JinghuStatusApp: NSObject, NSApplicationDelegate {
         menu.addItem(menuSocItem)
         menu.addItem(menuVdecItem)
         menu.addItem(menuPenItem)
+        let btHealItem = NSMenuItem(title: "热恢复蓝牙 (免重启 / 不断 Wi-Fi)…", action: #selector(hotRecoverBluetoothInteractive), keyEquivalent: "b")
+        btHealItem.target = self
+        menu.addItem(btHealItem)
         menu.addItem(.separator())
 
         menuKeepAwakeItem = NSMenuItem(title: "保持屏幕常亮 (防休眠)", action: #selector(toggleKeepAwake), keyEquivalent: "k")
@@ -2987,6 +3118,7 @@ private final class JinghuStatusApp: NSObject, NSApplicationDelegate {
             d.onExportReport = { [weak self] in self?.exportReport() }
             d.onToggleKeepAwake = { [weak self] in self?.toggleKeepAwake() }
             d.onExpandStorage = { [weak self] in self?.expandStorageInteractive() }
+            d.onHotRecoverBluetooth = { [weak self] in self?.hotRecoverBluetoothInteractive() }
             d.isKeepAwakeOn = { [weak self] in self?.keepAwake ?? false }
             dashboard = d
         }
@@ -3126,6 +3258,94 @@ private final class JinghuStatusApp: NSObject, NSApplicationDelegate {
         }
     }
 
+    @objc private func hotRecoverBluetoothInteractive() {
+        NSApp.activate(ignoringOtherApps: true)
+        guard readSysctlString("kern.jinghu_bt_status") != nil else {
+            let a = NSAlert()
+            a.alertStyle = .warning
+            a.messageText = "当前内核尚未包含蓝牙热恢复接口"
+            a.informativeText = "请先通过「系统更新与存储」升级至 v1.0.13 及以上内核，即可使用免重启蓝牙热恢复。"
+            a.addButton(withTitle: "好的")
+            a.runModal()
+            return
+        }
+        let confirm = NSAlert()
+        confirm.alertStyle = .informational
+        confirm.messageText = "确认执行 MT6639 蓝牙独立热恢复？"
+        confirm.informativeText = "将仅重置蓝牙核心 (GPIO_114 + BT RGU) 并重新下载补丁，约耗时 2.5 秒：\n• 不会重启平板，Wi-Fi 与网络保持不断线\n• 已配对的焦点笔/蓝牙外设将自动重连\n\n点击「立即热恢复」后将请求管理员授权。"
+        confirm.addButton(withTitle: "立即热恢复")
+        confirm.addButton(withTitle: "取消")
+        guard confirm.runModal() == .alertFirstButtonReturn else { return }
+
+        let cmd = "/usr/sbin/sysctl -w kern.jinghu_bt_reset=1"
+        let appleScript = "do shell script \"\(appleScriptEscape(cmd))\" with administrator privileges with prompt \"Pad 7 Ultra 硬件助手需要管理员权限执行蓝牙芯片独立热恢复（不断 Wi-Fi、无需重启）。\""
+        DispatchQueue.global(qos: .userInitiated).async {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            p.arguments = ["-e", appleScript]
+            let outPipe = Pipe(), errPipe = Pipe()
+            p.standardOutput = outPipe; p.standardError = errPipe
+            do {
+                try p.run()
+                let outStr = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                let errStr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                p.waitUntilExit()
+                guard p.terminationStatus == 0 else {
+                    let combined = (errStr + "\n" + outStr).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let canceled = combined.contains("-128") || combined.localizedCaseInsensitiveContains("User canceled")
+                    DispatchQueue.main.async {
+                        let a = NSAlert()
+                        a.alertStyle = .warning
+                        a.messageText = canceled ? "已取消蓝牙热恢复" : "蓝牙热恢复触发失败"
+                        a.informativeText = canceled ? "未对蓝牙子系统做任何更改。" : combined
+                        a.addButton(withTitle: "好的")
+                        a.runModal()
+                    }
+                    return
+                }
+                // Wait up to 6s for stage=READY
+                var finalStatus = ""
+                var ready = false
+                for _ in 0..<24 {
+                    Thread.sleep(forTimeInterval: 0.25)
+                    let st = readSysctlString("kern.jinghu_bt_status") ?? ""
+                    finalStatus = st
+                    if st.contains("stage=READY") && !st.contains("rec=0 ") {
+                        ready = true
+                        break
+                    }
+                }
+                if !ready {
+                    finalStatus = readSysctlString("kern.jinghu_bt_status") ?? finalStatus
+                    ready = finalStatus.contains("stage=READY")
+                }
+                let elapsed = CFAbsoluteTimeGetCurrent() - t0
+                DispatchQueue.main.async {
+                    self.refreshNow()
+                    if ready {
+                        self.penController.connectKnownPen(auto: false)
+                    }
+                    let a = NSAlert()
+                    a.alertStyle = ready ? .informational : .warning
+                    a.messageText = ready ? String(format: "蓝牙热恢复成功 (%.2f 秒)", elapsed) : "蓝牙热恢复已触发，仍在初始化中"
+                    a.informativeText = "当前内核蓝牙状态：\n\(finalStatus)"
+                    a.addButton(withTitle: "好的")
+                    a.runModal()
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    let a = NSAlert()
+                    a.alertStyle = .warning
+                    a.messageText = "执行失败"
+                    a.informativeText = error.localizedDescription
+                    a.addButton(withTitle: "好的")
+                    a.runModal()
+                }
+            }
+        }
+    }
+
     @objc private func exportReport() {
         let s = latestSnap
         let checks = collector.buildSubsystemChecks(s)
@@ -3139,13 +3359,15 @@ private final class JinghuStatusApp: NSObject, NSApplicationDelegate {
         lines.append("DVFS Tier \(s.dvfsTier): CPU=\(s.cpuMhz) MHz  GPU=\(s.gpuMhz) MHz  DDR=\(s.ddrMbps) MT/s")
         lines.append(String(format: "电池: %d%%  %.3fV  %+dmA  %+.2fW  %.1f°C  charging=%@", s.battSoc, Double(s.battMv)/1000.0, s.battMa, s.battWatts, s.battTempC, s.battCharging ? "YES" : "NO"))
         lines.append("")
-        lines.append("--- 12 项硬件自检 ---")
+        lines.append("--- 16 项硬件自检 ---")
         for c in checks {
             lines.append("[\(c.level.badge)] \(c.title): \(c.summary) | \(c.detail)")
         }
         lines.append("")
         lines.append("--- 原始内核遥测 ---")
         lines.append("jinghu-perf-diag: \(s.perfDiagRaw)")
+        lines.append("jinghu-xnu-v3: \(s.xnuV3Raw)")
+        lines.append("kern.jinghu_bt_status: \(s.btStatusRaw)")
         lines.append("kern.jinghu_vdec_status: \(s.vdecRaw)")
         lines.append("kern.jinghu_stylus_status: \(s.stylusRaw)")
         lines.append("kern.jinghu_dp_status: \(s.dpRaw)")

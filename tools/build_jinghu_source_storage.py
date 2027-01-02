@@ -218,6 +218,7 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
         "-I", str(args.common / "drivers/XringPerf/include"),
         "-I", str(args.device / "drivers/XringUfs"),
         "-I", str(args.device / "drivers/XringMaliCsf"),
+        "-I", str(args.device / "drivers/JinghuDisplay"),
         "-I", str(args.device / "drivers/JinghuRamOverlay"),
         "-I", str(args.violin / "drivers/ViolinRamOverlay"),
         "-I", str(args.unixnu / "drivers/RamBlock"),

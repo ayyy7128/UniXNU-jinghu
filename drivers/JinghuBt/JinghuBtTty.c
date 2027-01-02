@@ -31,12 +31,18 @@ extern kern_return_t thread_terminate(thread_t);
 /* Bridge callbacks implemented in JinghuBtUart.cpp */
 extern void     xring_bt_bridge_tx_from_skywalk(const uint8_t *data, uint32_t len);
 extern uint32_t xring_bt_bridge_rx_to_skywalk(uint8_t *out, uint32_t max_len);
+extern void     xring_bt_bridge_on_skywalk_client_event(uint32_t connected);
 extern void     xring_bt_kprintf(const char *fmt, ...);
+extern size_t   xring_bt_format_diag(char *out, size_t cap);
+extern int      jinghu_bt_trigger_recovery(uint32_t reason);
+extern uint32_t jinghu_bt_get_recovery_count(void);
 
 /* Exports called by JinghuBtUart.cpp (replaces iPadOS XringBtSkywalk.c on macOS 27.3) */
 int      xring_bt_skywalk_start(uint32_t initial_baud);
 void     xring_bt_skywalk_set_active(int active);
+void     xring_bt_skywalk_set_recovering(void);
 int      xring_bt_skywalk_is_started(void);
+int      xring_bt_skywalk_is_channel_up(void);
 void     xring_bt_skywalk_kick_rx(void);
 void     xring_bt_skywalk_get_stats(uint32_t *started_out,
                                     uint32_t *channel_up_out,
@@ -195,6 +201,7 @@ static int bt_tty_open(dev_t dev __unused, int flags __unused, int devtype __unu
     bt_tty.open_count++;
     bt_tty_termios_default();
     lck_mtx_unlock(&bt_tty_lock);
+    xring_bt_bridge_on_skywalk_client_event(1u);
     xring_bt_kprintf("[JINGHU_BT_TTY] /dev/" BT_TTY_NAME " opened (#%u speed=%u)\n",
                      bt_tty.open_count, bt_tty.speed);
     return 0;
@@ -210,6 +217,7 @@ static int bt_tty_close(dev_t dev __unused, int flags __unused, int devtype __un
     bt_tty_wake_readers();
     bt_tty_wake_writers();
     lck_mtx_unlock(&bt_tty_lock);
+    xring_bt_bridge_on_skywalk_client_event(0u);
     xring_bt_kprintf("[JINGHU_BT_TTY] /dev/" BT_TTY_NAME " closed\n");
     return 0;
 }
@@ -442,12 +450,40 @@ static int bt_tty_power_on_sysctl SYSCTL_HANDLER_ARGS
     return error ? error : SYSCTL_OUT(req, &value, sizeof(value));
 }
 
+static int bt_tty_status_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+    char buf[512];
+    buf[0] = '\0';
+    (void)xring_bt_format_diag(buf, sizeof(buf));
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
+}
+
+static int bt_tty_reset_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+    int val = (int)jinghu_bt_get_recovery_count();
+    int error = sysctl_handle_int(oidp, &val, 0, req);
+    if (error || !req->newptr) {
+        return error;
+    }
+    if (val > 0) {
+        /* Reason 5 = XR_BT_HEAL_MANUAL */
+        (void)jinghu_bt_trigger_recovery(5u);
+    }
+    return 0;
+}
+
 SYSCTL_PROC(_kern, OID_AUTO, qbt_boot, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
             NULL, 0, bt_tty_boot_sysctl, "I", "MT6639 Bluetooth bring-up result");
 SYSCTL_PROC(_kern, OID_AUTO, qbt_power_on, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
             NULL, 0, bt_tty_power_on_sysctl, "I", "MT6639 Bluetooth startup request");
 SYSCTL_STRING(_kern, OID_AUTO, qbt_firmware, CTLFLAG_RD | CTLFLAG_LOCKED,
               bt_tty.firmware, sizeof(bt_tty.firmware), "MT6639 Bluetooth firmware label");
+SYSCTL_PROC(_kern, OID_AUTO, jinghu_bt_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, bt_tty_status_sysctl, "A", "MT6639 Bluetooth live v2.7g-heal telemetry");
+SYSCTL_PROC(_kern, OID_AUTO, jinghu_bt_reset, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, bt_tty_reset_sysctl, "I", "Trigger live MT6639 BT-only hot recovery");
 
 /* ============================================================================
  * XringBtSkywalk compatibility hooks consumed by JinghuBtUart.cpp
@@ -487,7 +523,9 @@ void xring_bt_skywalk_set_active(int active)
     lck_mtx_lock(&bt_tty_lock);
     bt_tty.active = (active != 0);
     bt_tty.boot = bt_tty.active ? 0 : ENETDOWN;
-    if (!bt_tty.active) {
+    if (bt_tty.active) {
+        bt_tty.closing = false;
+    } else {
         bt_tty.rx_head = 0;
         bt_tty.rx_len = 0;
     }
@@ -499,9 +537,31 @@ void xring_bt_skywalk_set_active(int active)
                      active, bt_tty.boot, bt_tty.node ? "/dev/" BT_TTY_NAME : "pending", bt_tty.speed);
 }
 
+void xring_bt_skywalk_set_recovering(void)
+{
+    lck_mtx_lock(&bt_tty_lock);
+    bt_tty.active = false;
+    bt_tty.boot = -1; /* pending: next open() smoothly sleeps until recovery finishes */
+    bt_tty.closing = true; /* kick any currently blocked read() out cleanly */
+    bt_tty.rx_head = 0;
+    bt_tty.rx_len = 0;
+    bt_tty_wake_readers();
+    bt_tty_wake_writers();
+    lck_mtx_unlock(&bt_tty_lock);
+    xring_bt_kprintf("[JINGHU_BT_TTY] recovering=1 (boot=-1 pending)\n");
+}
+
 int xring_bt_skywalk_is_started(void)
 {
     return bt_tty.started ? 1 : 0;
+}
+
+int xring_bt_skywalk_is_channel_up(void)
+{
+    lck_mtx_lock(&bt_tty_lock);
+    int up = (bt_tty.open && !bt_tty.closing && bt_tty.boot == 0) ? 1 : 0;
+    lck_mtx_unlock(&bt_tty_lock);
+    return up;
 }
 
 void xring_bt_skywalk_kick_rx(void)

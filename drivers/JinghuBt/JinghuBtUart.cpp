@@ -52,6 +52,8 @@
 #include "XringBtUartCore.h"
 #include "XringBtHciBridgeCore.h"
 #include "XringBtStylusTapCore.h"
+#include "XringBtResilienceCore.h"
+#include "JinghuBtSleepHealCore.h"
 
 extern "C" {
 
@@ -75,10 +77,12 @@ extern int  violin_wifi_fw_ready(void);
 extern int  violin_wifi_fw_read(const char *path, uint8_t **outBuf, size_t *outLen);
 extern void violin_wifi_fw_free(uint8_t *buf, size_t len);
 
-/* XringBtSkywalk.c interfaces (same archive libXringBtUart.a) */
+/* XringBtSkywalk.c / JinghuBtTty.c interfaces */
 extern int  xring_bt_skywalk_start(uint32_t initial_baud);
 extern void xring_bt_skywalk_set_active(int active);
+extern void xring_bt_skywalk_set_recovering(void);
 extern int  xring_bt_skywalk_is_started(void);
+extern int  xring_bt_skywalk_is_channel_up(void);
 extern void xring_bt_skywalk_kick_rx(void);
 extern void xring_bt_skywalk_get_stats(uint32_t *started_out,
                                        uint32_t *channel_up_out,
@@ -89,11 +93,16 @@ extern void xring_bt_skywalk_get_stats(uint32_t *started_out,
                                        uint32_t *rx_alloc_fail_out,
                                        uint32_t *bufsz_out);
 
-/* Callbacks exported to XringBtSkywalk.c */
+/* Callbacks exported to JinghuBtTty.c / JinghuSleep.cpp */
 void     xring_bt_bridge_tx_from_skywalk(const uint8_t *data, uint32_t len);
 uint32_t xring_bt_bridge_rx_to_skywalk(uint8_t *out, uint32_t max_len);
+void     xring_bt_bridge_on_skywalk_client_event(uint32_t connected);
 void     xring_bt_kprintf(const char *fmt, ...);
 size_t   jinghu_bt_stylus_format_status(char *out, size_t cap);
+void     jinghu_bt_on_sleep_prepare(void);
+void     jinghu_bt_on_system_wake(void);
+int      jinghu_bt_trigger_recovery(uint32_t reason);
+uint32_t jinghu_bt_get_recovery_count(void);
 
 extern void jinghu_stylus_ble_set_connected(uint32_t model, uint32_t connected) __attribute__((weak_import));
 extern void jinghu_stylus_ble_ingest_pressure(const uint8_t *report, size_t len) __attribute__((weak_import));
@@ -178,6 +187,8 @@ struct XringBtState {
     IOService *btService;
 
     volatile uint32_t workerRunning;
+    volatile uint32_t recoveryRunning;
+    volatile uint32_t pendingRecoverReason;
     volatile uint32_t pumpRunning;
     volatile uint32_t pumpStopReq;
     volatile uint32_t bringupAttempts;
@@ -215,6 +226,7 @@ struct XringBtState {
 
     /* Slice 2A Bidirectional H4 HCI Bridge (all static BSS, 0 stack pressure!) */
     XrBtHciBridge        bridge;
+    XrBtHealWatchdog     heal;
     XrBtH4Frame          txScratchFrame;
     XrBtH4Frame          rxScratchFrame;
     uint8_t              pumpTxFrameBuf[XR_BT_H4_MAX_FRAME];
@@ -772,8 +784,42 @@ static void publishBluetoothIOService(uint32_t activeBaud)
     }
 }
 
+/* Wave 3.10 (bt=v2.7g): Service MT6639 runtime dynamic patch download
+ * (`04 0E 04 01 01 FE <idx>`) directly from btHciPumpWorker (sole dwuart3 owner). */
+static __attribute__((noinline)) void serviceDynamicPatchDl(const XrBtUartHwOps *uops, uint8_t binIdx)
+{
+    uint8_t *fwBuf = nullptr;
+    size_t   fwLen = 0u;
+    int frc = violin_wifi_fw_read(kMt6639BtFwPath, &fwBuf, &fwLen);
+    if (frc != 0 || !fwBuf || fwLen == 0u) {
+        if (gBt.bridgeLock) lck_mtx_lock(gBt.bridgeLock);
+        gBt.bridge.dyn_dl_fail++;
+        if (gBt.bridgeLock) lck_mtx_unlock(gBt.bridgeLock);
+        printf("[XRING_BT] dynamic_dl idx=0x%02x fw_read failed rc=%d\n",
+               static_cast<unsigned>(binIdx), frc);
+        if (fwBuf) violin_wifi_fw_free(fwBuf, fwLen);
+        return;
+    }
+
+    uint32_t sent = 0u, chunks = 0u;
+    int rc = xr_mt6639_bt_dynamic_dl_section(uops, fwBuf, fwLen, &gBt.patchImg, binIdx,
+                                             gBt.pumpTxFrameBuf, sizeof(gBt.pumpTxFrameBuf),
+                                             &sent, &chunks, &gBt.tel);
+    violin_wifi_fw_free(fwBuf, fwLen);
+
+    if (gBt.bridgeLock) lck_mtx_lock(gBt.bridgeLock);
+    if (rc == XR_BT_OK) {
+        gBt.bridge.dyn_dl_done++;
+    } else {
+        gBt.bridge.dyn_dl_fail++;
+    }
+    if (gBt.bridgeLock) lck_mtx_unlock(gBt.bridgeLock);
+    printf("[XRING_BT] dynamic_dl idx=0x%02x rc=%d sent=%u B chunks=%u\n",
+           static_cast<unsigned>(binIdx), rc, sent, chunks);
+}
+
 /*
- * Bounded Bidirectional H4 HCI Pump Thread (Slice 2A, active only when bt.enable == 2).
+ * Bounded Bidirectional H4 HCI Pump Thread (bt=v2.7g + Sleep/Watchdog Self-Heal).
  */
 static void btHciPumpWorker(void * /*param*/, int /*wait_result*/)
 {
@@ -786,13 +832,54 @@ static void btHciPumpWorker(void * /*param*/, int /*wait_result*/)
         hwDelayUs, hwSleepMs, hwNowUs
     };
 
-    kprintf("[XRING_BT] Slice 2A H4 HCI pump started\n");
+    kprintf("[XRING_BT] v2.7g-heal H4 HCI pump started\n");
     uint32_t idleTicks = 0u;
 
     while (__atomic_load_n(&gBt.pumpStopReq, __ATOMIC_ACQUIRE) == 0u &&
            __atomic_load_n(&violin_knob_bt_enable, __ATOMIC_ACQUIRE) == XR_BT_ENABLE_SLICE2A_SKYWALK) {
         bool txDidWork = false;
         bool rxDidWork = false;
+
+        /* 0a. Sleep-wake & HCI silence watchdog evaluation */
+        const uint64_t nowUs  = hwNowUs(nullptr);
+        const uint8_t  curLsr = static_cast<uint8_t>(hwUartRead32(nullptr, XR_DW_UART_LSR) & 0xFFu);
+        const uint8_t  curLcr = static_cast<uint8_t>(hwUartRead32(nullptr, XR_DW_UART_LCR) & 0xFFu);
+        uint32_t healReason = XR_BT_HEAL_NONE;
+        XrBtHealAction healAct = XrBtHealActNone;
+        if (gBt.bridgeLock) lck_mtx_lock(gBt.bridgeLock);
+        healAct = xr_bt_heal_eval(&gBt.heal, nowUs, curLsr, curLcr, &healReason);
+        if (gBt.bridgeLock) lck_mtx_unlock(gBt.bridgeLock);
+
+        if (healAct == XrBtHealActWakeByte) {
+            uint8_t wake = XR_H4_PKT_WAKEUP;
+            (void)xr_bt_uart_tx_poll(&uops, &wake, 1u, 5000u);
+            IOSleep(5u);
+            txDidWork = true;
+        } else if (healAct == XrBtHealActRecover) {
+            printf("[XRING_BT] v2.7g-heal watchdog triggering BT-only hot recovery "
+                   "(reason=%s lsr=0x%02x lcr=0x%02x tx_unans=%u rst_streak=%u drops=%u)\n",
+                   xr_bt_heal_reason_name(healReason),
+                   static_cast<unsigned>(curLsr), static_cast<unsigned>(curLcr),
+                   gBt.heal.tx_cmds_since_rx, gBt.heal.hci_reset_streak, gBt.heal.consec_tx_drops);
+            __atomic_store_n(&gBt.pumpRunning, 0u, __ATOMIC_RELEASE);
+            (void)jinghu_bt_trigger_recovery(healReason);
+            return;
+        }
+
+        /* 0b. Wave 3.10: Service any pending MT6639 dynamic patch download BEFORE host TX! */
+        bool    doDynDl = false;
+        uint8_t dynIdx  = 0u;
+        if (gBt.bridgeLock) lck_mtx_lock(gBt.bridgeLock);
+        if (gBt.bridge.dyn_dl_pending) {
+            doDynDl = true;
+            dynIdx  = gBt.bridge.dyn_dl_pending_idx;
+            gBt.bridge.dyn_dl_pending = false;
+        }
+        if (gBt.bridgeLock) lck_mtx_unlock(gBt.bridgeLock);
+        if (doDynDl) {
+            serviceDynamicPatchDl(&uops, dynIdx);
+            txDidWork = true;
+        }
 
         for (uint32_t txLoop = 0u; txLoop < 8u; ++txLoop) {
             uint16_t txLen = 0u;
@@ -802,27 +889,63 @@ static void btHciPumpWorker(void * /*param*/, int /*wait_result*/)
             if (txLen == 0u) {
                 break;
             }
-            int trc = xr_bt_uart_tx_poll(&uops, gBt.pumpTxFrameBuf, txLen, 20000u);
-            if (trc == XR_BT_OK) {
-                gBt.tel.tx_bytes += txLen;
-                txDidWork = true;
-            } else if (trc == XR_BT_ERR_DEAD_BUS) {
-                gBt.tel.last_error = XR_BT_ERR_DEAD_BUS;
-                kprintf("[XRING_BT] H4 pump TX dead-bus abort\n");
-                goto exit_pump;
+            for (uint32_t attempt = 0u; attempt <= XR_BT_PUMP_TX_MAX_RETRIES; ++attempt) {
+                int trc = xr_bt_uart_tx_poll(&uops, gBt.pumpTxFrameBuf, txLen, 20000u);
+                XrBtPumpTxAction act = xr_bt_pump_tx_retry_action(trc, attempt);
+                if (act == XrBtPumpTxDone) {
+                    gBt.tel.tx_bytes += txLen;
+                    if (gBt.bridgeLock) lck_mtx_lock(gBt.bridgeLock);
+                    xr_bt_heal_on_tx_ok(&gBt.heal);
+                    xr_bt_heal_on_tx_cmd(&gBt.heal, gBt.pumpTxFrameBuf, txLen, hwNowUs(nullptr));
+                    if (gBt.bridgeLock) lck_mtx_unlock(gBt.bridgeLock);
+                    txDidWork = true;
+                    break;
+                }
+                if (act == XrBtPumpTxAbort) {
+                    gBt.tel.last_error = XR_BT_ERR_DEAD_BUS;
+                    printf("[XRING_BT] H4 pump TX dead-bus abort -> triggering BT recovery\n");
+                    __atomic_store_n(&gBt.pumpRunning, 0u, __ATOMIC_RELEASE);
+                    (void)jinghu_bt_trigger_recovery(XR_BT_HEAL_PUMP_DEAD);
+                    return;
+                }
+                if (act == XrBtPumpTxRetry) {
+                    if (gBt.bridgeLock) lck_mtx_lock(gBt.bridgeLock);
+                    gBt.bridge.tx_timeout_retries++;
+                    if (gBt.bridgeLock) lck_mtx_unlock(gBt.bridgeLock);
+                    uint8_t wake = XR_H4_PKT_WAKEUP;
+                    (void)xr_bt_uart_tx_poll(&uops, &wake, 1u, 5000u);
+                    IOSleep(5u);
+                    continue;
+                }
+                if (gBt.bridgeLock) lck_mtx_lock(gBt.bridgeLock);
+                gBt.bridge.tx_timeout_drops++;
+                xr_bt_heal_on_tx_drop(&gBt.heal);
+                if (gBt.bridgeLock) lck_mtx_unlock(gBt.bridgeLock);
+                printf("[XRING_BT] H4 pump TX timeout drop len=%u msr=0x%x lsr=0x%x consec=%u\n",
+                       static_cast<unsigned>(txLen),
+                       hwUartRead32(nullptr, XR_DW_UART_MSR) & 0xFFu,
+                       hwUartRead32(nullptr, XR_DW_UART_LSR) & 0xFFu,
+                       gBt.heal.consec_tx_drops);
+                break;
             }
         }
 
-        /* Coalesce up to 4x512 B (2048 B) UART RX drain into a single Skywalk RX kick per tick */
+        /* Coalesce up to 4x512 B (2048 B) UART RX drain into a single TTY RX kick per tick */
         uint32_t rxEnqTotal = 0u;
+        const bool clientUp = (xring_bt_skywalk_is_channel_up() != 0);
         for (uint32_t rxBatch = 0u; rxBatch < 4u; ++rxBatch) {
             size_t rxCnt = 0u;
             while (rxCnt < sizeof(gBt.pumpRxChunkBuf)) {
                 uint32_t lsr = hwUartRead32(nullptr, XR_DW_UART_LSR) & 0xFFu;
                 if (lsr == 0xFFu) {
                     gBt.tel.last_error = XR_BT_ERR_DEAD_BUS;
-                    kprintf("[XRING_BT] H4 pump RX dead-bus abort\n");
-                    goto exit_pump;
+                    printf("[XRING_BT] H4 pump RX dead-bus abort -> triggering BT recovery\n");
+                    __atomic_store_n(&gBt.pumpRunning, 0u, __ATOMIC_RELEASE);
+                    (void)jinghu_bt_trigger_recovery(XR_BT_HEAL_PUMP_DEAD);
+                    return;
+                }
+                if ((lsr & XR_DW_LSR_ERR_MASK) != 0u) {
+                    gBt.tel.lsr_err_or |= (lsr & XR_DW_LSR_ERR_MASK);
                 }
                 if ((lsr & XR_DW_LSR_DR) == 0u) {
                     break;
@@ -834,7 +957,13 @@ static void btHciPumpWorker(void * /*param*/, int /*wait_result*/)
             }
             gBt.tel.rx_bytes += static_cast<uint32_t>(rxCnt);
             if (gBt.bridgeLock) lck_mtx_lock(gBt.bridgeLock);
-            rxEnqTotal += xr_bt_bridge_rx_feed_uart_bytes(&gBt.bridge, gBt.pumpRxChunkBuf, rxCnt, &gBt.rxScratchFrame);
+            uint32_t fed = xr_bt_bridge_rx_feed_uart_bytes_ex(
+                &gBt.bridge, gBt.pumpRxChunkBuf, rxCnt, &gBt.rxScratchFrame,
+                nullptr, nullptr, clientUp);
+            rxEnqTotal += fed;
+            if (fed > 0u || gBt.bridge.dyn_dl_pending) {
+                xr_bt_heal_on_rx_ok(&gBt.heal, hwNowUs(nullptr));
+            }
             if (gBt.bridgeLock) lck_mtx_unlock(gBt.bridgeLock);
             rxDidWork = true;
             if (rxCnt < sizeof(gBt.pumpRxChunkBuf)) {
@@ -854,9 +983,19 @@ static void btHciPumpWorker(void * /*param*/, int /*wait_result*/)
         IOSleep(sleepMs);
     }
 
-exit_pump:
-    kprintf("[XRING_BT] Slice 2A H4 HCI pump stopped\n");
+    kprintf("[XRING_BT] v2.7g-heal H4 HCI pump stopped\n");
     __atomic_store_n(&gBt.pumpRunning, 0u, __ATOMIC_RELEASE);
+}
+
+static void stopHciPumpOnly()
+{
+    __atomic_store_n(&gBt.pumpStopReq, 1u, __ATOMIC_SEQ_CST);
+    for (uint32_t w = 0u; w < 100u; ++w) {
+        if (__atomic_load_n(&gBt.pumpRunning, __ATOMIC_ACQUIRE) == 0u) {
+            break;
+        }
+        IOSleep(10u);
+    }
 }
 
 static void stopHciPumpBounded()
@@ -1144,6 +1283,7 @@ static void btBringupWorker(void * /*param*/, int /*wait_result*/)
         (void)PE_parse_boot_argn("bt-vsc-compat", &vscCompatArg, sizeof(vscCompatArg));
         if (gBt.bridgeLock) lck_mtx_lock(gBt.bridgeLock);
         xr_bt_bridge_init(&gBt.bridge, vscCompatArg != 0u);
+    xr_bt_heal_init(&gBt.heal);
         if (gBt.bridgeLock) lck_mtx_unlock(gBt.bridgeLock);
 
         publishBluetoothIOService(gBt.tel.active_baud);
@@ -1159,6 +1299,126 @@ static void btBringupWorker(void * /*param*/, int /*wait_result*/)
     }
 
     __atomic_store_n(&gBt.workerRunning, 0u, __ATOMIC_RELEASE);
+}
+
+/*
+ * Bounded BT-Only Hot Recovery Worker (STRICTLY ZERO Wi-Fi 7 / PMIC impact!):
+ *   1. Pauses /dev/cu.BLTH into pending state (so bluetoothd open() smoothly waits)
+ *      and stops btHciPumpWorker.
+ *   2. Drops ONLY BT_RST (GPIO_114) via xr_connv3_bt_power_off(), sleeps 30 ms.
+ *   3. Runs full xr_mt6639_bt_bringup_ex() (UART3 clk/pinmux/baud + BT_RST pulse +
+ *      guarded BT-only 0x70028610 RGU pulse if needed + FW + CONNFEM + WMT ON + HCI).
+ *   4. Resets H4 bridge parsers/rings, marks /dev/cu.BLTH ready, restarts H4 pump.
+ */
+static void btRecoveryWorker(void * /*param*/, int /*wait_result*/)
+{
+    const uint32_t reason = __atomic_load_n(&gBt.pendingRecoverReason, __ATOMIC_ACQUIRE);
+
+    if (gBt.isQemu || !gBt.bootInitDone || !ensureMmioMapped() ||
+        __atomic_load_n(&violin_knob_bt_enable, __ATOMIC_ACQUIRE) != XR_BT_ENABLE_SLICE2A_SKYWALK) {
+        __atomic_store_n(&gBt.recoveryRunning, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+
+    /* Wait briefly if initial boot bring-up worker is still running */
+    for (uint32_t w = 0u; w < 150u && __atomic_load_n(&gBt.workerRunning, __ATOMIC_ACQUIRE) != 0u; ++w) {
+        IOSleep(100u);
+    }
+    if (__atomic_load_n(&gBt.workerRunning, __ATOMIC_ACQUIRE) != 0u) {
+        __atomic_store_n(&gBt.recoveryRunning, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+
+    if (gBt.bridgeLock) lck_mtx_lock(gBt.bridgeLock);
+    xr_bt_heal_mark_recovery_start(&gBt.heal, reason, hwNowUs(nullptr));
+    const uint32_t recNum = gBt.heal.total_recoveries;
+    if (gBt.bridgeLock) lck_mtx_unlock(gBt.bridgeLock);
+
+    printf("[XRING_BT] HOT-RECOVERY #%u START reason=%s (Wi-Fi safe BT-only RGU/GPIO114)\n",
+           recNum, xr_bt_heal_reason_name(reason));
+
+    /* Put /dev/cu.BLTH in recovering/pending mode & stop pump */
+    xring_bt_skywalk_set_recovering();
+    stopHciPumpOnly();
+
+    const uint32_t pstage = readPcie1Stage();
+    const uint32_t wantBaud = (__atomic_load_n(&violin_knob_bt_baud, __ATOMIC_ACQUIRE) != 0u)
+                                  ? XR_BT_BAUD_12M : XR_BT_BAUD_4M;
+
+    XrConnv3HwOps gops = { nullptr, hwGpioRead, hwGpioWrite, hwSleepMs };
+    XrBtUartHwOps uops = {
+        nullptr,
+        hwCrgRead32, hwCrgWrite32,
+        hwIomRead32, hwIomWrite32,
+        hwIocRead32, hwIocWrite32,
+        hwUartRead32, hwUartWrite32,
+        hwDelayUs, hwSleepMs, hwNowUs
+    };
+    XrBtMtRguOps rguOps = {
+        nullptr,
+        hwMtBar0ReadConnVer,
+        hwMtBar0BtRguRead32,
+        hwMtBar0BtRguWrite32,
+        hwMtBar0PreKickSnapshot,
+        hwSleepMs
+    };
+
+    /* Strictly BT-only power-off pulse (GPIO_114 LOW; arbiter guards Wi-Fi & PMIC) */
+    (void)xr_connv3_bt_power_off(&gBt.arb, &gops, pstage);
+    IOSleep(30u);
+
+    uint8_t *fwBuf = nullptr;
+    size_t   fwLen = 0u;
+    int frc = violin_wifi_fw_read(kMt6639BtFwPath, &fwBuf, &fwLen);
+    int rc = XR_BT_ERR_FW_PARSE;
+    if (frc == 0 && fwBuf && fwLen > 0u) {
+        (void)xr_connv3_dw_gpio_set_input_bit(hwGpio4RegRead32, hwGpio4RegWrite32,
+                                              nullptr, XR_GPIO4_BIT_UART3_RXD);
+        xr_bt_memzero(&gBt.tel, sizeof(gBt.tel));
+        snapshotReadOnlyXray(pstage, true);
+        const bool allowRguKick = (__atomic_load_n(&violin_knob_bt_rgu_kick, __ATOMIC_ACQUIRE) != 0u);
+        rc = xr_mt6639_bt_bringup_ex(&gBt.arb, &gops, &uops, &rguOps, allowRguKick,
+                                     pstage, wantBaud, fwBuf, fwLen, &gBt.patchImg, &gBt.tel);
+        violin_wifi_fw_free(fwBuf, fwLen);
+        snapshotGpioTelemetry();
+        snapshotReadOnlyXray(pstage, false);
+    } else if (fwBuf) {
+        violin_wifi_fw_free(fwBuf, fwLen);
+    }
+
+    if (rc == XR_BT_OK) {
+        gBt.hwReady = true;
+        if (gBt.bridgeLock) lck_mtx_lock(gBt.bridgeLock);
+        xr_bt_bridge_on_client_reconnect(&gBt.bridge);
+        xr_bt_heal_mark_recovery_done(&gBt.heal, true);
+        if (gBt.bridgeLock) lck_mtx_unlock(gBt.bridgeLock);
+
+        xring_bt_skywalk_set_active(1);
+        (void)startHciPumpIfIdle();
+        printf("[XRING_BT] HOT-RECOVERY #%u PASS reason=%s baud=%u rk=(%u/%u/%u/%u/%u) bd=%02x:%02x:%02x:%02x:%02x:%02x wifi_safe=%u\n",
+               recNum, xr_bt_heal_reason_name(reason), gBt.tel.active_baud,
+               static_cast<unsigned>(gBt.tel.mt_rgu_kick_allowed),
+               static_cast<unsigned>(gBt.tel.mt_rgu_fastpath),
+               static_cast<unsigned>(gBt.tel.mt_rgu_kicked),
+               static_cast<unsigned>(gBt.tel.mt_rgu_pad_retry),
+               static_cast<unsigned>(gBt.tel.mt_rgu_woke_chip),
+               gBt.tel.bd_addr[5], gBt.tel.bd_addr[4], gBt.tel.bd_addr[3],
+               gBt.tel.bd_addr[2], gBt.tel.bd_addr[1], gBt.tel.bd_addr[0],
+               gBt.tel.wifi_safe ? 1u : 0u);
+    } else {
+        if (gBt.bridgeLock) lck_mtx_lock(gBt.bridgeLock);
+        xr_bt_heal_mark_recovery_done(&gBt.heal, false);
+        if (gBt.bridgeLock) lck_mtx_unlock(gBt.bridgeLock);
+        xr_bt_uart_snapshot_hw(&uops, &gBt.tel);
+        logBringupFailureDiag(rc);
+        printf("[XRING_BT] HOT-RECOVERY #%u FAILED reason=%s rc=%d\n",
+               recNum, xr_bt_heal_reason_name(reason), rc);
+        /* Re-arm TTY + pump so manual retry or subsequent wake can try again */
+        xring_bt_skywalk_set_active(1);
+        (void)startHciPumpIfIdle();
+    }
+
+    __atomic_store_n(&gBt.recoveryRunning, 0u, __ATOMIC_RELEASE);
 }
 
 static int launchWorkerIfIdle()
@@ -1267,6 +1527,76 @@ static __attribute__((noinline)) void dispatchStylusTapBatchUnlocked(const XrBtS
             break;
         }
     }
+}
+
+void xring_bt_bridge_on_skywalk_client_event(uint32_t connected)
+{
+    XrBtStylusEventBatch discBatch = {};
+    if (gBt.bridgeLock) lck_mtx_lock(gBt.bridgeLock);
+    xr_bt_bridge_on_client_reconnect(&gBt.bridge);
+    xr_bt_heal_on_client_reconnect(&gBt.heal);
+    if (gStylusTap.inited) {
+        xr_bt_h4_parser_init(&gStylusTap.txParser);
+        xr_bt_stylus_tap_reset_conns(&gStylusTap.tap, &discBatch);
+    }
+    if (gBt.bridgeLock) lck_mtx_unlock(gBt.bridgeLock);
+    if (discBatch.count > 0u) {
+        dispatchStylusTapBatchUnlocked(&discBatch);
+    }
+    kprintf("[XRING_BT] TTY client event connected=%u (bridge reset #%u)\n",
+            connected, gBt.bridge.client_resets);
+}
+
+void jinghu_bt_on_sleep_prepare(void)
+{
+    if (!gBt.bootInitDone || gBt.isQemu) return;
+    if (gBt.bridgeLock) lck_mtx_lock(gBt.bridgeLock);
+    xr_bt_heal_on_sleep(&gBt.heal);
+    if (gBt.bridgeLock) lck_mtx_unlock(gBt.bridgeLock);
+}
+
+void jinghu_bt_on_system_wake(void)
+{
+    if (!gBt.bootInitDone || gBt.isQemu) return;
+    if (__atomic_load_n(&violin_knob_bt_enable, __ATOMIC_ACQUIRE) != XR_BT_ENABLE_SLICE2A_SKYWALK) {
+        return;
+    }
+    if (gBt.bridgeLock) lck_mtx_lock(gBt.bridgeLock);
+    xr_bt_heal_on_wake(&gBt.heal, hwNowUs(nullptr));
+    if (gBt.bridgeLock) lck_mtx_unlock(gBt.bridgeLock);
+
+    /* If pump died before/during sleep, kick hot recovery immediately on wake! */
+    if (__atomic_load_n(&gBt.pumpRunning, __ATOMIC_ACQUIRE) == 0u &&
+        __atomic_load_n(&gBt.workerRunning, __ATOMIC_ACQUIRE) == 0u) {
+        printf("[XRING_BT] wake detected stopped H4 pump -> triggering BT-only hot recovery\n");
+        (void)jinghu_bt_trigger_recovery(XR_BT_HEAL_PUMP_DEAD);
+    }
+}
+
+int jinghu_bt_trigger_recovery(uint32_t reason)
+{
+    if (!gBt.bootInitDone || gBt.isQemu) return -1;
+    uint32_t expected = 0u;
+    if (!__atomic_compare_exchange_n(&gBt.recoveryRunning, &expected, 1u, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return 0; /* already recovering */
+    }
+    __atomic_store_n(&gBt.pendingRecoverReason, reason, __ATOMIC_RELEASE);
+    thread_t th = nullptr;
+    int kr = kernel_thread_start(btRecoveryWorker, nullptr, &th);
+    if (kr != 0) {
+        __atomic_store_n(&gBt.recoveryRunning, 0u, __ATOMIC_RELEASE);
+        return -1;
+    }
+    if (th) {
+        thread_deallocate(th);
+    }
+    return 0;
+}
+
+uint32_t jinghu_bt_get_recovery_count(void)
+{
+    return gBt.heal.total_recoveries;
 }
 
 void xring_bt_bridge_tx_from_skywalk(const uint8_t *data, uint32_t len)
@@ -1379,6 +1709,7 @@ int xring_bt_selftest(uint32_t *passed_out)
     uint32_t vscCompatArg = 0u;
     (void)PE_parse_boot_argn("bt-vsc-compat", &vscCompatArg, sizeof(vscCompatArg));
     xr_bt_bridge_init(&gBt.bridge, vscCompatArg != 0u);
+    xr_bt_heal_init(&gBt.heal);
     if (passed_out) {
         *passed_out = p1 + p2;
     }
@@ -1398,6 +1729,7 @@ int xring_bt_boot_init(void)
     uint32_t vscCompatArg = 0u;
     (void)PE_parse_boot_argn("bt-vsc-compat", &vscCompatArg, sizeof(vscCompatArg));
     xr_bt_bridge_init(&gBt.bridge, vscCompatArg != 0u);
+    xr_bt_heal_init(&gBt.heal);
 
     uint32_t qemuArg = 0u;
     (void)PE_parse_boot_argn("violin_qemu", &qemuArg, sizeof(qemuArg));
@@ -1512,42 +1844,41 @@ size_t xring_bt_format_diag(char *out, size_t cap)
                                &skTx, &skRx, &skAllocFail, &skBufsz);
 
     const auto &t = gBt.tel;
-    /* Compact <450 B layout so vsh 512 B diag buffer NEVER truncates! */
+    const auto &b = gBt.bridge;
+    const auto &h = gBt.heal;
+    const uint32_t liveLsr = gBt.mmioMapped ? (hwUartRead32(nullptr, XR_DW_UART_LSR) & 0xFFu) : t.uart_lsr;
+    const uint32_t liveMsr = gBt.mmioMapped ? (hwUartRead32(nullptr, XR_DW_UART_MSR) & 0xFFu) : t.uart_msr;
+    const uint32_t liveLcr = gBt.mmioMapped ? (hwUartRead32(nullptr, XR_DW_UART_LCR) & 0xFFu) : t.uart_lcr;
+    const uint32_t recBusy = __atomic_load_n(&gBt.recoveryRunning, __ATOMIC_ACQUIRE);
+
     int n = snprintf(
         out, cap,
-        "bt=v2.7a en=%u busy=%u pump=%u st=%u stage=%s(%u) err=%d baud=%u "
-        "fw=%u/%u fem=%u mfr=0x%04x bd=%02x:%02x:%02x:%02x:%02x:%02x "
-        "pcie=%u rst=%u rk=%u/%u/%u/%u/%u sk=%u/%u kctl=%u uuid=%u iosvc=%u vmm0=%u "
-        "h4=%u/%u vsc=%u std=%u s1002=%u drop=%u/%u dyn=%u "
-        "lb=%u/%uus/c%u lsr=0x%x/e%x msr=0x%x txrx=%u/%u "
-        "rgu=(w%x,b%x->%x) bst=(b%x->%x) mt=(v%x,p%x->%x,b%x->%x)",
-        en, busy, pump, stOk,
+        "bt=v2.7g-heal en=%u busy=%u/%u pump=%u stage=%s(%u) err=%d baud=%u "
+        "bd=%02x:%02x:%02x:%02x:%02x:%02x pcie=%u rst=%u "
+        "sk=%u/%u opens=%u h4=%u/%u drop=%u/%u crst=%u "
+        "dyn=%u/%u/%u txr=%u/%u "
+        "uart(lsr=0x%x/e%x,msr=0x%x,lcr=0x%x) txrx=%u/%u "
+        "slp=%u/%u/wb%u heal=%u/%u/%u(%s,unans=%u,rsts=%u) "
+        "fl(tx=0x%04x,cc=0x%04x/0x%02x,hw=0x%02x)",
+        en, busy, recBusy, pump,
         stageName(t.stage), t.stage, t.last_error,
         t.active_baud,
-        t.fw_sections_done, t.fw_payload_sent, t.connfem_sent,
-        t.lmp_mfr,
         t.bd_addr[5], t.bd_addr[4], t.bd_addr[3],
         t.bd_addr[2], t.bd_addr[1], t.bd_addr[0],
         pstage, gBt.arb.bt_rst_phys ? 1u : 0u,
-        static_cast<unsigned>(t.mt_rgu_kick_allowed),
-        static_cast<unsigned>(t.mt_rgu_fastpath),
-        static_cast<unsigned>(t.mt_rgu_kicked),
-        static_cast<unsigned>(t.mt_rgu_pad_retry),
-        static_cast<unsigned>(t.mt_rgu_woke_chip),
-        skStart, skUp, kctl, uuidSrv, gBt.ioServicePublished ? 1u : 0u, vmmAct,
-        gBt.bridge.tx_frames_to_chip, gBt.bridge.rx_frames_to_host,
-        gBt.bridge.vsc_synthesized, gBt.bridge.std_synthesized,
-        gBt.bridge.supp_cmds_patched,
-        gBt.bridge.tx_ring.dropped_full, gBt.bridge.rx_ring.dropped_full,
-        gBt.bridge.dyn_dl_events,
-        static_cast<unsigned>(t.loopback_ok), t.lb_dt_us,
-        static_cast<unsigned>(t.clk_calibrated),
-        t.uart_lsr, t.lsr_err_or, t.uart_msr,
+        skStart, skUp, kctl,
+        b.tx_frames_to_chip, b.rx_frames_to_host,
+        b.tx_ring.dropped_full, b.rx_ring.dropped_full, b.client_resets,
+        b.dyn_dl_events, b.dyn_dl_done, b.dyn_dl_fail,
+        b.tx_timeout_retries, b.tx_timeout_drops,
+        liveLsr, t.lsr_err_or, liveMsr, liveLcr,
         t.tx_bytes, t.rx_bytes,
-        t.mt_rgu_wf, t.mt_rgu_bt_pre, t.mt_rgu_bt_post,
-        t.mt_bgf_pwr_st_pre, t.mt_bgf_pwr_st_post,
-        t.mt_conn_ver, t.mt_pwr_pre, t.mt_pwr_post,
-        t.mt_bgf_pre, t.mt_bgf_post);
+        h.sleep_count, h.wake_count, h.wake_bytes_sent,
+        h.total_recoveries, h.total_recovery_ok, h.total_recovery_fail,
+        xr_bt_heal_reason_name(h.last_reason),
+        h.tx_cmds_since_rx, h.hci_reset_streak,
+        b.flight.last_tx_op, b.flight.last_cc_op, b.flight.last_cc_status,
+        b.flight.last_hw_err);
     if (n < 0) {
         out[0] = '\0';
         return 0u;

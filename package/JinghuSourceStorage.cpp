@@ -36,6 +36,7 @@
 #include "XringUfsRoot.h"
 #include "XringMaliCsf.h"
 #include "ViolinDpuTbuCoreV2.h"
+#include "ViolinFrameDeadlineCoreV3.h"
 
 extern kmod_info_t g_kernel_kmod_info;
 
@@ -65,6 +66,13 @@ volatile uint32_t jinghu_dpu_tbu_fault_dbg = 0u;
 volatile uint32_t jinghu_dpu_tbu_fault_st = 0u;
 volatile uint64_t jinghu_dpu_irq_count = 0ULL;
 volatile uint32_t jinghu_dpu_irq_attached = 0u;
+volatile uint64_t jinghu_dl_v3_ok = 0ULL;
+volatile uint64_t jinghu_dl_v3_late = 0ULL;
+volatile uint64_t jinghu_dl_v3_miss = 0ULL;
+volatile uint64_t jinghu_dl_v3_hw_used = 0ULL;
+volatile uint32_t jinghu_dl_v3_min_margin_us = 0u;
+volatile uint32_t jinghu_dl_v3_period_us = 0u;
+volatile uint32_t jinghu_dl_v3_urgency = 0u;
 
 extern volatile uint32_t armcpu_smp_requested;
 extern volatile uint32_t armcpu_smp_running;
@@ -88,6 +96,7 @@ extern volatile uint64_t xring_mali_tiler_bytes;
 extern volatile uint32_t xring_mali_bo_free_busy;
 
 extern volatile uint32_t native_legacy_swap_accepted_count;
+extern volatile uint32_t jinghu_oled_hz __attribute__((weak_import));
 extern volatile uint32_t native_legacy_swap_rejected_count;
 extern volatile uint32_t native_legacy_rej_reason;
 extern volatile uint32_t native_legacy_frame_count;
@@ -247,9 +256,16 @@ static volatile uint32_t gDpuIrqStatus = 0u;
 static volatile uint32_t gDpuIrqFrameHits = 0u;
 static uint32_t gDpuIrqEvent = 0u;
 static uint64_t gDpuTicksPerUs = 24ULL;
+static uint64_t gDpuCntfrqHz = 24000000ULL;
+static uint32_t gDlV3Enabled = 1u;
 static volatile uint64_t gDpuEofCount = 0ULL;
 static volatile uint64_t gDpuLastEofTicks = 0ULL;
 static volatile uint64_t gDpuEofPeriodTicks = 0ULL;
+static uint64_t gDpuPendingOfferTicks = 0ULL;
+static uint64_t gDpuPendingOfferVsyncSeq = 0ULL;
+static uint64_t gDpuPendingOfferVsyncTicks = 0ULL;
+static uint64_t gDpuPendingOfferPeriodTicks = 0ULL;
+static bool gDpuPendingOfferWasInFlight = false;
 constexpr uint32_t kDpuV21GuardUs   = 15u;
 constexpr uint32_t kDpuV21PostUs    = 25u;
 constexpr uint32_t kDpuV21MaxWaitUs = 60u;
@@ -314,14 +330,15 @@ static void dpuOnl0Isr(void *)
         const uint64_t prevTicks = gDpuLastEofTicks;
         if (prevTicks != 0ULL && nowTicks > prevTicks) {
             const uint64_t dt = nowTicks - prevTicks;
-            const uint64_t minPer = 6500ULL * gDpuTicksPerUs;  /* > ~153 Hz cap */
-            const uint64_t maxPer = 19000ULL * gDpuTicksPerUs; /* < ~52 Hz floor (covers 60/90/120 Hz) */
+            const bool is120 = (&jinghu_oled_hz == nullptr) || (jinghu_oled_hz >= 100u);
+            const uint64_t minPer = (is120 ? 7600ULL : 15200ULL) * gDpuTicksPerUs;
+            const uint64_t maxPer = (is120 ? 9200ULL : 18200ULL) * gDpuTicksPerUs;
             if (dt >= minPer && dt <= maxPer) {
                 const uint64_t cur = gDpuEofPeriodTicks;
                 gDpuEofPeriodTicks = (cur == 0ULL) ? dt : ((cur * 3ULL + dt) >> 2);
-                gDpuEofCount = gDpuEofCount + 1ULL;
             }
         }
+        gDpuEofCount = gDpuEofCount + 1ULL;
         gDpuLastEofTicks = nowTicks;
     }
     gDpuIrqStatus |= (st & kDpuFrameMask);
@@ -363,7 +380,15 @@ static void dpuTbuInit(vm_offset_t dpu)
     uint64_t cntfrq = 0ULL;
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(cntfrq));
     if (cntfrq >= 1000000ULL) {
+        gDpuCntfrqHz = cntfrq;
         gDpuTicksPerUs = cntfrq / 1000000ULL;
+    }
+    uint32_t dlV3Arg = 1u;
+    (void)PE_parse_boot_argn("perf120-vsync-dl", &dlV3Arg, sizeof(dlV3Arg));
+    gDlV3Enabled = (dlV3Arg != 0u) ? 1u : 0u;
+    if (gDpuEofPeriodTicks == 0ULL) {
+        const bool is120 = (&jinghu_oled_hz == nullptr) || (jinghu_oled_hz >= 100u);
+        gDpuEofPeriodTicks = (gDpuCntfrqHz * (is120 ? 8333ULL : 16667ULL)) / 1000000ULL;
     }
     uint32_t zcArg = 1u;
     (void)PE_parse_boot_argn("jinghu-dpu-zc", &zcArg, sizeof(zcArg));
@@ -472,6 +497,14 @@ static void xringDpuRefreshThread(void *, wait_result_t)
         uint64_t reqTlbPa = 0ULL;
         IOMemoryDescriptor *pendingMem = nullptr;
         uint64_t pendingPa0 = 0ULL;
+        uint64_t reqOfferTicks = 0ULL;
+        uint64_t reqOfferVsyncSeq = 0ULL;
+        uint64_t reqOfferVsyncTicks = 0ULL;
+        uint64_t reqOfferPeriodTicks = 0ULL;
+        bool reqOfferWasInFlight = false;
+        uint32_t maliWaitUs = 0u;
+        uint64_t commitTicks = 0ULL;
+        uint64_t commitVsyncSeq = 0ULL;
         const bool syncedMode = (native_legacy_swap_accepted_count != 0u);
         if (gDpuLock) {
             bool timedOut = false;
@@ -505,11 +538,34 @@ static void xringDpuRefreshThread(void *, wait_result_t)
             pendingPa0 = gDpuPendingTbuPa0;
             gDpuPendingTbuMem = nullptr;
             gDpuPendingTbuPa0 = 0ULL;
+            reqOfferTicks = gDpuPendingOfferTicks;
+            reqOfferVsyncSeq = gDpuPendingOfferVsyncSeq;
+            reqOfferVsyncTicks = gDpuPendingOfferVsyncTicks;
+            reqOfferPeriodTicks = gDpuPendingOfferPeriodTicks;
+            reqOfferWasInFlight = gDpuPendingOfferWasInFlight;
+            gDpuPendingOfferTicks = 0ULL;
+            gDpuPendingOfferVsyncSeq = 0ULL;
+            gDpuPendingOfferVsyncTicks = 0ULL;
+            gDpuPendingOfferPeriodTicks = 0ULL;
+            gDpuPendingOfferWasInFlight = false;
             reqSlot = gDpuReqSlot;
             reqIova = gDpuReqIova;
             reqTlbPa = gDpuReqTlbPa;
             gDpuInFlight = true;
             IOLockUnlock(gDpuLock);
+        }
+
+        /* CMD-mode OLED pipelining adjustment: if this frame was queued while the previous
+         * frame was still scanning out to the panel (owning V_1), its true presentation
+         * window begins at the previous frame's EOF (targeting V_2), not before V_1! */
+        if (reqIsTbu && reqOfferWasInFlight && gDpuIrqLock != nullptr) {
+            IOInterruptState ig = IOSimpleLockLockDisableInterrupt(gDpuIrqLock);
+            reqOfferVsyncSeq = gDpuEofCount;
+            reqOfferVsyncTicks = gDpuLastEofTicks;
+            reqOfferPeriodTicks = gDpuEofPeriodTicks;
+            IOSimpleLockUnlockEnableInterrupt(gDpuIrqLock, ig);
+            const uint64_t popTicks = dpuReadCntpct();
+            reqOfferTicks = (popTicks >= reqOfferVsyncTicks) ? popTicks : reqOfferVsyncTicks;
         }
 
         /* Async pipelined Mali GPU fence wait + 4-slot TBU lookup/fill off ws_main_thread! */
@@ -520,8 +576,13 @@ static void xringDpuRefreshThread(void *, wait_result_t)
             if (&xring_mali_scanout_read_begin != nullptr &&
                 &xring_mali_scanout_read_wait != nullptr &&
                 &xring_mali_scanout_read_end != nullptr) {
+                const uint64_t waitStartTicks = dpuReadCntpct();
                 xring_mali_scanout_read_begin(pendingMem);
                 maliReady = xring_mali_scanout_read_wait();
+                const uint64_t waitEndTicks = dpuReadCntpct();
+                if (waitEndTicks > waitStartTicks) {
+                    maliWaitUs = violin_v2_ticks_to_us(waitEndTicks - waitStartTicks, gDpuCntfrqHz);
+                }
                 scanoutHeld = true;
             }
             const uint64_t maliSeq = (&xring_mali_scanout_last_seq != nullptr) ? xring_mali_scanout_last_seq() : 1ULL;
@@ -718,6 +779,8 @@ static void xringDpuRefreshThread(void *, wait_result_t)
             dpuWrite32(dpu, kDpuIntrOff, kDpuFrameMask);
             dpuWrite32(dpu, kDpuScene0CtlOff + 4u, dpuRead32(dpu, kDpuScene0CtlOff + 4u) | 1u);
             dpuWrite32(dpu, kDpuScene0CtlOff + 8u, dpuRead32(dpu, kDpuScene0CtlOff + 8u) | 1u);
+            commitTicks = dpuReadCntpct();
+            commitVsyncSeq = gDpuEofCount;
             IOSimpleLockUnlockEnableInterrupt(gDpuIrqLock, istate);
 
             uint64_t dl1 = 0ULL;
@@ -765,6 +828,8 @@ static void xringDpuRefreshThread(void *, wait_result_t)
             dpuWrite32(dpu, kDpuIntrOff, savedMask | kDpuFrameMask);
             dpuWrite32(dpu, kDpuScene0CtlOff + 4u, dpuRead32(dpu, kDpuScene0CtlOff + 4u) | 1u);
             dpuWrite32(dpu, kDpuScene0CtlOff + 8u, dpuRead32(dpu, kDpuScene0CtlOff + 8u) | 1u);
+            commitTicks = dpuReadCntpct();
+            commitVsyncSeq = reqOfferVsyncSeq;
             __asm__ volatile("dsb sy" ::: "memory");
             for (uint32_t poll = 0; poll < 40u; ++poll) {
                 status |= dpuRead32(dpu, kDpuIntrOff + 0x24u);
@@ -825,6 +890,40 @@ static void xringDpuRefreshThread(void *, wait_result_t)
                 if (ok && reqSlot >= 0 && commitMaliSeq != 0ULL) {
                     __atomic_store_n(&gDpuLastLatchedTbuSlot, reqSlot, __ATOMIC_RELEASE);
                     __atomic_store_n(&gDpuLastLatchedMaliSeq, commitMaliSeq, __ATOMIC_RELEASE);
+                }
+                if (ok && reqOfferTicks != 0ULL && commitTicks >= reqOfferTicks) {
+                    const ViolinV3DeadlineResult dlRes = violin_v3_eval_frame_deadline(
+                        reqOfferTicks, commitTicks,
+                        reqOfferVsyncSeq, reqOfferVsyncTicks,
+                        commitVsyncSeq, reqOfferPeriodTicks,
+                        gDpuCntfrqHz, maliWaitUs, irqOn, gDlV3Enabled);
+                    if (dlRes.used_hw_vsync) {
+                        __atomic_add_fetch(&jinghu_dl_v3_hw_used, 1ULL, __ATOMIC_RELAXED);
+                    }
+                    __atomic_store_n(&jinghu_dl_v3_period_us, dlRes.period_us, __ATOMIC_RELAXED);
+                    if (dlRes.level == 0u) {
+                        __atomic_add_fetch(&jinghu_dl_v3_ok, 1ULL, __ATOMIC_RELAXED);
+                        if (dlRes.margin_us > 0u) {
+                            const uint32_t curMin = __atomic_load_n(&jinghu_dl_v3_min_margin_us, __ATOMIC_RELAXED);
+                            if (curMin == 0u || dlRes.margin_us < curMin) {
+                                __atomic_store_n(&jinghu_dl_v3_min_margin_us, dlRes.margin_us, __ATOMIC_RELAXED);
+                            }
+                        }
+                    } else if (dlRes.level == 1u) {
+                        __atomic_add_fetch(&jinghu_dl_v3_late, 1ULL, __ATOMIC_RELAXED);
+                        if (dlRes.margin_us > 0u) {
+                            const uint32_t curMin = __atomic_load_n(&jinghu_dl_v3_min_margin_us, __ATOMIC_RELAXED);
+                            if (curMin == 0u || dlRes.margin_us < curMin) {
+                                __atomic_store_n(&jinghu_dl_v3_min_margin_us, dlRes.margin_us, __ATOMIC_RELAXED);
+                            }
+                        }
+                        if (__atomic_load_n(&jinghu_dl_v3_urgency, __ATOMIC_RELAXED) < 1u) {
+                            __atomic_store_n(&jinghu_dl_v3_urgency, 1u, __ATOMIC_RELEASE);
+                        }
+                    } else {
+                        __atomic_add_fetch(&jinghu_dl_v3_miss, 1ULL, __ATOMIC_RELAXED);
+                        __atomic_store_n(&jinghu_dl_v3_urgency, 2u, __ATOMIC_RELEASE);
+                    }
                 }
                 uint64_t f = __atomic_add_fetch(&jinghu_dpu_tbu_flips, 1ULL, __ATOMIC_RELAXED);
                 if (f == 1ULL) {
@@ -1113,6 +1212,18 @@ extern "C" int jinghu_dpu_tbu_flip(IOMemoryDescriptor *mem, uint32_t width,
     /* Non-blocking latest-wins handoff to xringDpuRefreshThread!
      * Never sleep on gDpuInFlight or xring_mali_scanout_read_wait() inside swap_end(),
      * eliminating ws_main_thread 35.7% kern_SwapEnd stalls & 62% vsync_callback mutex stalls. */
+    const uint64_t offerTicks = dpuReadCntpct();
+    uint64_t offerVsyncSeq = 0ULL;
+    uint64_t offerVsyncTicks = 0ULL;
+    uint64_t offerPeriodTicks = 0ULL;
+    if (gDpuIrqLock != nullptr) {
+        IOInterruptState ig = IOSimpleLockLockDisableInterrupt(gDpuIrqLock);
+        offerVsyncSeq = gDpuEofCount;
+        offerVsyncTicks = gDpuLastEofTicks;
+        offerPeriodTicks = gDpuEofPeriodTicks;
+        IOSimpleLockUnlockEnableInterrupt(gDpuIrqLock, ig);
+    }
+
     IOMemoryDescriptor *oldPending = nullptr;
     IOLockLock(gDpuLock);
     if (__atomic_load_n(&gTbuFaultTripped, __ATOMIC_ACQUIRE) || gDpuCopying) {
@@ -1123,6 +1234,11 @@ extern "C" int jinghu_dpu_tbu_flip(IOMemoryDescriptor *mem, uint32_t width,
     oldPending = gDpuPendingTbuMem;
     gDpuPendingTbuMem = mem;
     gDpuPendingTbuPa0 = pa0;
+    gDpuPendingOfferTicks = offerTicks;
+    gDpuPendingOfferVsyncSeq = offerVsyncSeq;
+    gDpuPendingOfferVsyncTicks = offerVsyncTicks;
+    gDpuPendingOfferPeriodTicks = offerPeriodTicks;
+    gDpuPendingOfferWasInFlight = gDpuInFlight;
     gDpuReqIsTbu = true;
     ++gDpuReqSeq;
     IOLockWakeup(gDpuLock, &gDpuReqSeq, true);

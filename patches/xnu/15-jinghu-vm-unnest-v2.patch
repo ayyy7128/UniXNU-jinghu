@@ -1,0 +1,203 @@
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -137,6 +137,7 @@
+ #endif /* DEVELOPMENT || DEBUG */
+ #include <vm/vm_protect_noop.h>
+ #include <vm/vm_lazy_cow.h>
++#include <vm/ViolinVmUnnestCoreV2.h>
+ #include <ptrcheck.h>
+ #include <san/kasan.h>
+ 
+@@ -6380,6 +6381,156 @@
+ 	return kr;
+ }
+ 
++
++/* Jinghu/Violin Wave 3.57c zero-unnest fast paths for sealed nested DYLD shared-region submaps.
++ * Kill-switch: boot-arg violin-dyld-ro-fast=0 (default 1 = enabled). */
++static int violin_dyld_ro_fast_state = -1;
++volatile uint64_t jinghu_vm_unnest_prot_skips = 0;
++volatile uint64_t jinghu_vm_unnest_beh_skips  = 0;
++volatile uint64_t jinghu_vm_unnest_inh_skips  = 0;
++
++static bool
++violin_vm_unnest_v2_enabled(void)
++{
++	int st = os_atomic_load(&violin_dyld_ro_fast_state, relaxed);
++	if (__improbable(st < 0)) {
++		uint32_t v = 1u;
++		(void)PE_parse_boot_argn("violin-dyld-ro-fast", &v, sizeof(v));
++		uint32_t passed = 0u;
++		int rc = violin_vm_unnest_v2_selftest(&passed);
++		st = (v != 0u && rc == 0 && passed == VIOLIN_VM_UNNEST_V2_SELFTEST_COUNT) ? 1 : 0;
++		if (os_atomic_cmpxchg(&violin_dyld_ro_fast_state, -1, st, relaxed)) {
++			printf("[JINGHU_VM_UNNEST_V2] en=%d selftest=%u/%u rc=%d\n",
++			    st, passed, VIOLIN_VM_UNNEST_V2_SELFTEST_COUNT, rc);
++		}
++	}
++	return st != 0;
++}
++
++static bool
++violin_vm_try_fast_ro_protect_ilocked(
++	vm_map_t        map,
++	vm_map_entry_t  entry,
++	vm_map_offset_t start,
++	vm_map_offset_t end,
++	boolean_t       set_max,
++	vm_prot_t       new_prot)
++{
++	if (!entry->is_sub_map || !entry->use_pmap || new_prot != VM_PROT_READ ||
++	    map == kernel_map || map->pmap == kernel_pmap) {
++		return false;
++	}
++	vm_map_t submap = VME_SUBMAP(entry);
++	if (submap == VM_MAP_NULL) {
++		return false;
++	}
++	struct ViolinVmProtectParentCheck p = {
++		.enabled          = violin_vm_unnest_v2_enabled(),
++		.is_kernel_pmap   = (map->pmap == kernel_pmap),
++		.set_max          = (set_max != FALSE),
++		.new_prot         = (uint32_t)new_prot,
++		.entry_is_sub_map = entry->is_sub_map,
++		.entry_use_pmap   = entry->use_pmap,
++		.entry_superpage  = (entry->superpage_size != 0),
++		.entry_prot       = (uint32_t)entry->protection,
++		.entry_max_prot   = (uint32_t)entry->max_protection,
++		.entry_start      = (uint64_t)entry->vme_start,
++		.entry_end        = (uint64_t)entry->vme_end,
++		.entry_offset     = (uint64_t)VME_OFFSET(entry),
++		.submap_is_nested = submap->is_nested_map,
++		.submap_is_sealed = vm_map_is_sealed(submap),
++		.req_start        = (uint64_t)start,
++		.req_end          = (uint64_t)end,
++	};
++	uint64_t sub_start = 0, sub_end = 0;
++	if (violin_vm_unnest_check_parent(&p, &sub_start, &sub_end) != VIOLIN_UNNEST_OK_FAST_RO) {
++		return false;
++	}
++	uint64_t cursor = sub_start;
++	uint32_t walked = 0;
++	vm_map_entry_t se = VM_MAP_ENTRY_NULL;
++	vm_map_lookup_or_next(submap, (vm_map_offset_t)sub_start, &se);
++	for (; se != vm_map_to_entry(submap) && (uint64_t)se->vme_start < sub_end; se = se->vme_next) {
++		if (++walked > VIOLIN_VM_UNNEST_MAX_SUB_ENTRIES) {
++			return false;
++		}
++		bool tpro = false;
++#if __arm64e__
++		tpro = se->used_for_tpro;
++#endif
++		struct ViolinVmSubEntryCheck sc = {
++			.is_sub_map    = se->is_sub_map,
++			.used_for_jit  = se->used_for_jit,
++			.used_for_tpro = tpro,
++			.override_nx   = override_nx(submap, VME_ALIAS(se)),
++			.prot          = (uint32_t)se->protection,
++			.max_prot      = (uint32_t)se->max_protection,
++			.range_start   = (uint64_t)se->vme_start,
++			.range_end     = (uint64_t)se->vme_end,
++		};
++		if (violin_vm_unnest_check_sub_entry(&sc, set_max != FALSE, cursor) != VIOLIN_UNNEST_OK_FAST_RO) {
++			return false;
++		}
++		cursor = ((uint64_t)se->vme_end < sub_end) ? (uint64_t)se->vme_end : sub_end;
++	}
++	if (cursor != sub_end) {
++		return false;
++	}
++	os_atomic_inc(&jinghu_vm_unnest_prot_skips, relaxed);
++	return true;
++}
++
++static bool
++violin_vm_try_skip_sealed_span(
++	vm_map_t        map,
++	vm_map_offset_t start,
++	vm_map_offset_t end,
++	bool            is_inherit,
++	int             arg_val)
++{
++	if (map == kernel_map || map->pmap == kernel_pmap || start >= end) {
++		return false;
++	}
++	if (!violin_vm_unnest_v2_enabled()) {
++		return false;
++	}
++	bool skip = false;
++	vm_map_ilk_lock(map);
++	vm_map_entry_t entry = vm_map_lookup(map, start);
++	if (entry != VM_MAP_ENTRY_NULL && entry->is_sub_map && entry->use_pmap) {
++		vm_map_t submap = VME_SUBMAP(entry);
++		if (submap != VM_MAP_NULL) {
++			struct ViolinVmSealedSubmapSpan sp = {
++				.enabled          = true,
++				.is_kernel_pmap   = (map->pmap == kernel_pmap),
++				.entry_is_sub_map = entry->is_sub_map,
++				.entry_use_pmap   = entry->use_pmap,
++				.entry_superpage  = (entry->superpage_size != 0),
++				.submap_is_nested = submap->is_nested_map,
++				.submap_is_sealed = vm_map_is_sealed(submap),
++				.entry_start      = (uint64_t)entry->vme_start,
++				.entry_end        = (uint64_t)entry->vme_end,
++				.req_start        = (uint64_t)start,
++				.req_end          = (uint64_t)end,
++			};
++			if (is_inherit) {
++				skip = violin_vm_unnest_can_skip_inherit(&sp, (uint32_t)entry->inheritance, (uint32_t)arg_val);
++			} else {
++				skip = violin_vm_unnest_can_skip_behavior(&sp, arg_val);
++			}
++		}
++	}
++	vm_map_ilk_unlock(map);
++	if (skip) {
++		if (is_inherit) {
++			os_atomic_inc(&jinghu_vm_unnest_inh_skips, relaxed);
++		} else {
++			os_atomic_inc(&jinghu_vm_unnest_beh_skips, relaxed);
++		}
++	}
++	return skip;
++}
++
+ static kern_return_t
+ vm_map_protect_core(
+ 	vm_map_t                original_map,
+@@ -6491,6 +6642,10 @@
+ 			start = SUPERPAGE_ROUND_DOWN(start);
+ 		}
+ 		end = SUPERPAGE_ROUND_UP(end);
++	} else if (clear_lrw == NULL &&
++	    violin_vm_try_fast_ro_protect_ilocked(original_map, entry, start, end, set_max, new_prot)) {
++		vm_map_ilk_unlock(original_map);
++		return KERN_SUCCESS;
+ 	}
+ 
+ 	vm_map_lock_ctx_set_preflight(ctx, ^kern_return_t (vm_map_lock_ctx_t vctx, vm_map_entry_t vme) {
+@@ -6806,6 +6961,11 @@
+ 		switch_vm_lazy_rw_materialize_overlap(map, start, end);
+ 	}
+ 
++	if (violin_vm_try_skip_sealed_span(map, start, end, true, (int)new_inheritance)) {
++		vmlp_api_end(VM_MAP_INHERIT, KERN_SUCCESS);
++		return KERN_SUCCESS;
++	}
++
+ 	vm_map_lock_ctx_set_preflight(ctx, ^kern_return_t (vm_map_lock_ctx_t vctx, vm_map_entry_t vme) {
+ 		kern_return_t ret = vm_map_inherit_preflight(vctx->vmlc_map, vme, new_inheritance);
+ 		assert(ret != KERN_INVALID_ADDRESS); /* translated by upper layer */
+@@ -15260,6 +15420,12 @@
+ 	{
+ 		VM_MAP_LOCK_CTX_DECLARE(ctx);
+ 
++		if (new_behavior != VM_BEHAVIOR_ZERO_WIRED_PAGES &&
++		    violin_vm_try_skip_sealed_span(map, start, end, false, (int)new_behavior)) {
++			vmlp_api_end(VM_MAP_BEHAVIOR_SET, KERN_SUCCESS);
++			return KERN_SUCCESS;
++		}
++
+ 		/* VM_BEHAVIOR_ZERO_WIRED_PAGES requires write access. */
+ 		vm_map_lock_preflight_t zwp_preflight =
+ 		    ^kern_return_t (vm_map_lock_ctx_t vctx, vm_map_entry_t vme) {
