@@ -75,9 +75,9 @@ to_gib() {
     awk -v b="$1" 'BEGIN { printf "%.2f GiB (%.1f GB)", b/1073741824.0, b/1000000000.0 }'
 }
 
-echo "  • 数据卷挂载点 ：$DATA_MOUNT"
-echo "  • APFS 容器盘符：/dev/$CONTAINER_DISK"
-[ -n "$PHYS_STORE" ] && echo "  • 底层 APFS 分区：/dev/$PHYS_STORE（所属整盘 /dev/$PHYS_WHOLE）"
+echo "  • 数据卷挂载点 ：${DATA_MOUNT}"
+echo "  • APFS 容器盘符：/dev/${CONTAINER_DISK}"
+[ -n "${PHYS_STORE}" ] && echo "  • 底层 APFS 分区：/dev/${PHYS_STORE}（所属整盘 /dev/${PHYS_WHOLE}）"
 if [ -n "$CONT_BYTES" ]; then
     echo "  • 当前容器容量 ：$(to_gib "$CONT_BYTES")"
 fi

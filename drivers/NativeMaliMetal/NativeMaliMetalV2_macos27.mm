@@ -55,6 +55,7 @@
 
 #include "air_to_nir/air_to_nir_cabi.h"
 #include "nm_mali_runtime.hpp"
+#include "nm_mali_stitch_spec.hpp"
 #include "nm_mali_xring_backend.hpp"
 
 using namespace nm::mali;
@@ -1197,6 +1198,18 @@ uint32_t mtlDataTypeToAirFcType(NSUInteger dt, uint32_t &outBytes) {
     case 54: outBytes = 2u; return 34u; /* Bool2 */
     case 55: outBytes = 3u; return 35u; /* Bool3 */
     case 56: outBytes = 4u; return 36u; /* Bool4 */
+    case 81: outBytes = 8u; return 37u;  /* Long */
+    case 82: outBytes = 16u; return 38u; /* Long2 */
+    case 83: outBytes = 24u; return 39u; /* Long3 */
+    case 84: outBytes = 32u; return 40u; /* Long4 */
+    case 85: outBytes = 8u; return 41u;  /* ULong */
+    case 86: outBytes = 16u; return 42u; /* ULong2 */
+    case 87: outBytes = 24u; return 43u; /* ULong3 */
+    case 88: outBytes = 32u; return 44u; /* ULong4 */
+    case 121: outBytes = 2u; return 45u; /* BFloat */
+    case 122: outBytes = 4u; return 46u; /* BFloat2 */
+    case 123: outBytes = 6u; return 47u; /* BFloat3 */
+    case 124: outBytes = 8u; return 48u; /* BFloat4 */
     default: return 0u;
     }
 }
@@ -1239,6 +1252,18 @@ static MTLDataType airFcTypeToMtlDataType(uint32_t airType) {
     case 34u: return static_cast<MTLDataType>(54); /* Bool2 */
     case 35u: return static_cast<MTLDataType>(55); /* Bool3 */
     case 36u: return static_cast<MTLDataType>(56); /* Bool4 */
+    case 37u: return static_cast<MTLDataType>(81);  /* Long */
+    case 38u: return static_cast<MTLDataType>(82);  /* Long2 */
+    case 39u: return static_cast<MTLDataType>(83);  /* Long3 */
+    case 40u: return static_cast<MTLDataType>(84);  /* Long4 */
+    case 41u: return static_cast<MTLDataType>(85);  /* ULong */
+    case 42u: return static_cast<MTLDataType>(86);  /* ULong2 */
+    case 43u: return static_cast<MTLDataType>(87);  /* ULong3 */
+    case 44u: return static_cast<MTLDataType>(88);  /* ULong4 */
+    case 45u: return static_cast<MTLDataType>(121); /* BFloat */
+    case 46u: return static_cast<MTLDataType>(122); /* BFloat2 */
+    case 47u: return static_cast<MTLDataType>(123); /* BFloat3 */
+    case 48u: return static_cast<MTLDataType>(124); /* BFloat4 */
     default:  return MTLDataTypeNone;
     }
 }
@@ -2862,7 +2887,7 @@ private:
         bytesPerImage:(NSUInteger)bytesPerImage {
     if (!_impl || !pixelBytes) return;
     const uint64_t et0 = nmv2NowUs();
-    _impl->replace_region_ex(static_cast<uint32_t>(region.origin.x),
+    const bool rrOk = _impl->replace_region_ex(static_cast<uint32_t>(region.origin.x),
                              static_cast<uint32_t>(region.origin.y),
                              static_cast<uint32_t>(region.origin.z),
                              static_cast<uint32_t>(region.size.width),
@@ -2873,6 +2898,17 @@ private:
                              pixelBytes,
                              static_cast<uint32_t>(bytesPerRow),
                              static_cast<uint32_t>(bytesPerImage));
+    if (!rrOk && gDiagLink.port != 0u) {
+        static std::atomic<uint32_t> sRrErr{0u};
+        if (sRrErr.fetch_add(1u) < 6u) {
+            char msg[64];
+            snprintf(msg, sizeof(msg), "V2_ERR rr f=%u %lux%lu bpr=%lu af=%d",
+                     _impl->format(), (unsigned long)region.size.width,
+                     (unsigned long)region.size.height, (unsigned long)bytesPerRow,
+                     _impl->is_afbc() ? 1 : 0);
+            gDiagLink.streamText(msg, 0x7ffeu);
+        }
+    }
     gProfEncUs.fetch_add(nmv2NowUs() - et0, std::memory_order_relaxed);
 }
 - (void)waitUntilComplete {
@@ -5675,6 +5711,17 @@ static void nmv2DiagLog(const char *fmt, ...) __attribute__((format(printf, 1, 2
                 aspect,
                 static_cast<uint32_t>(destinationLevel),
                 static_cast<uint32_t>(destinationSlice + z));
+            if (!ok && gDiagLink.port != 0u) {
+                static std::atomic<uint32_t> sB2tErr{0u};
+                if (sB2tErr.fetch_add(1u) < 6u) {
+                    char msg[64];
+                    snprintf(msg, sizeof(msg), "V2_ERR b2t f=%u %lux%lu bpr=%lu o=%llu/%llu",
+                             dt->format(), (unsigned long)sourceSize.width,
+                             (unsigned long)sourceSize.height, (unsigned long)sourceBytesPerRow,
+                             (unsigned long long)off, (unsigned long long)sb->length());
+                    gDiagLink.streamText(msg, 0x7ffeu);
+                }
+            }
 #if TARGET_OS_OSX
             if (nmv2DiagWatchedApp() && dt && (dt->is_compressed() || !ok)) {
                 static std::atomic<uint32_t> sB2tDiag{0u};
@@ -6924,7 +6971,10 @@ static char sNmv2MemoryReleaseKey;
     if (sharedCache) {
         _dev->set_cache_world_readable(true);
     } else {
-        _dev->set_system_cache_dir(resolveBackboarddSyscacheDir());
+        const std::string sysDir = resolveBackboarddSyscacheDir();
+        if (::access(sysDir.c_str(), R_OK) == 0) {
+            _dev->set_system_cache_dir(sysDir);
+        }
     }
 
     /* Populate _MTLDevice internal limits struct for IconRendering / CoreUI */
@@ -8756,11 +8806,13 @@ __attribute__((constructor)) static void nmv2EarlyMacos27EnvInit(void) {
     }
     dispatch_data_t dd = dispatch_data_create(metallib.bytes, metallib.length, nullptr, ^{ (void)metallib; });
     id lib = [self newLibraryWithData:dd error:error];
-    if (lib && warnings.length > 0u && error) {
-        *error = [NSError errorWithDomain:MTLLibraryErrorDomain
-                                     code:MTLLibraryErrorCompileWarning
-                                 userInfo:@{NSLocalizedDescriptionKey: warnings}];
+    /* Cocoa/ObjC NSError** contract: keep *error == nil when lib != nil so
+     * C++/ObjC callers (e.g. Geekbench 7 workload_driver) checking `if (err)`
+     * do not abort on non-fatal shader compiler warnings. */
+    if (nm::mali::rt::nmv2_should_clear_compile_error(lib != nil, warnings.length > 0u) && error) {
+        *error = nil;
     }
+    (void)warnings;
     return lib;
 }
 
@@ -8774,6 +8826,36 @@ __attribute__((constructor)) static void nmv2EarlyMacos27EnvInit(void) {
     });
 }
 
+static NSData *nmv2UnwrapSpecializedBitcode(NSData *specBlob,
+                                            const char *primaryName,
+                                            const char *altName) {
+    if (!specBlob || specBlob.length < 4u) return nil;
+    const auto *raw = static_cast<const uint8_t *>(specBlob.bytes);
+    const size_t len = static_cast<size_t>(specBlob.length);
+    if (memcmp(raw, "MTLB", 4) == 0) {
+        auto idx = nmv2BuildMtlbFastIndex(raw, len);
+        if (idx && idx->valid) {
+            if (primaryName && primaryName[0]) {
+                if (NSData *d = nmv2ExtractMtlbFunctionBitcode(idx.get(), raw, len, primaryName)) return d;
+            }
+            if (altName && altName[0]) {
+                if (NSData *d = nmv2ExtractMtlbFunctionBitcode(idx.get(), raw, len, altName)) return d;
+            }
+            for (const auto &kv : idx->entries) {
+                if (kv.second.has_bc) {
+                    const uint64_t off = idx->bitcode_at + kv.second.bc_off;
+                    const uint64_t bcLen = kv.second.bc_len;
+                    if (off <= len && bcLen <= len - off) {
+                        return [NSData dataWithBytes:raw + off length:static_cast<NSUInteger>(bcLen)];
+                    }
+                }
+            }
+        }
+        return nil;
+    }
+    return specBlob;
+}
+
 - (id)_nmv2StitchWithDag:(NSString *)dag
                functions:(NSArray *)functions
                    error:(NSError **)error {
@@ -8781,71 +8863,168 @@ __attribute__((constructor)) static void nmv2EarlyMacos27EnvInit(void) {
         if (error) *error = nmv2Error("stitched library needs DAG text and functions");
         return nil;
     }
-    std::vector<uint8_t> req;
-    auto pushU32 = [&](uint32_t v) {
-        const uint8_t *b = reinterpret_cast<const uint8_t *>(&v);
-        req.insert(req.end(), b, b + 4);
-    };
-    const char *dagC = dag.UTF8String;
-    pushU32(0x64616720u /* 'dag ' */);
-    req.insert(req.end(), dagC, dagC + strlen(dagC) + 1);
-    pushU32(0x6e756d66u /* 'numf' */);
-    pushU32(static_cast<uint32_t>(functions.count));
-    for (id fnObj in functions) {
-        NSData *bc = nil;
-        if ([fnObj isKindOfClass:[NMV2Function class]]) {
-            NMV2Function *f = fnObj;
-            if (f->_libraryObj && f->_libraryObj->_impl) {
+    auto buildAndRunStitch = [&](bool forceIsolate,
+                                 NSString **outFailure,
+                                 NSData **outCacheKey) -> id {
+        std::vector<uint8_t> req;
+        auto pushU32 = [&](uint32_t v) {
+            const uint8_t *b = reinterpret_cast<const uint8_t *>(&v);
+            req.insert(req.end(), b, b + 4);
+        };
+        const char *dagC = dag.UTF8String;
+        pushU32(0x64616720u /* 'dag ' */);
+        req.insert(req.end(), dagC, dagC + strlen(dagC) + 1);
+        std::vector<NSData *> uniqueBitcodes;
+        uniqueBitcodes.reserve(functions.count);
+        for (id fnObj in functions) {
+            NSData *bc = nil;
+            NSString *srcNS = nil, *targetNS = nil;
+            const char *srcName = "?";
+            const char *targetName = "?";
+            NMV2Function *f = [fnObj isKindOfClass:[NMV2Function class]] ? (NMV2Function *)fnObj : nil;
+            if (f && f->_libraryObj && f->_libraryObj->_impl) {
                 const auto &raw = f->_libraryObj->_impl->raw_air_bytes;
-                const char *fnName = (f->_sourceName ?: [f name]).UTF8String;
+                srcNS = f->_sourceName ?: [f name];
+                targetNS = [f name];
+                srcName = srcNS.UTF8String ?: "?";
+                targetName = targetNS.UTF8String ?: srcName;
                 auto idx = f->_libraryObj->_mtlbIndex
                     ? f->_libraryObj->_mtlbIndex
                     : nmv2GetMtlbFastIndex(f->_libraryObj->_impl.get());
-                bc = nmv2ExtractMtlbFunctionBitcode(idx.get(), raw.data(), raw.size(), fnName);
+                bc = nmv2ExtractMtlbFunctionBitcode(idx.get(), raw.data(), raw.size(), srcName);
             }
-        }
-        if (!bc) {
-            if (isWatchedDiagProcess() && gDiagLink.port != 0u) {
-                static std::atomic<uint32_t> sStBcErr{0u};
-                if (sStBcErr.fetch_add(1u) < 4u) {
-                    const char *fnN = [fnObj isKindOfClass:[NMV2Function class]]
-                        ? ((((NMV2Function *)fnObj)->_sourceName ?: [(NMV2Function *)fnObj name]).UTF8String ?: "?")
-                        : "?";
-                    char msg[64];
-                    snprintf(msg, sizeof(msg), "V2_ERR stitch_bc %.40s", fnN);
-                    gDiagLink.streamText(msg, 0x7ffeu);
+            if (!bc) {
+                if (isWatchedDiagProcess() && gDiagLink.port != 0u) {
+                    static std::atomic<uint32_t> sStBcErr{0u};
+                    if (sStBcErr.fetch_add(1u) < 4u) {
+                        char msg[64];
+                        snprintf(msg, sizeof(msg), "V2_ERR stitch_bc %.40s", srcName);
+                        gDiagLink.streamText(msg, 0x7ffeu);
+                    }
+                }
+                if (outFailure) *outFailure = @"stitched function has no bitcode";
+                return nil;
+            }
+            const bool hasAlias = (strcmp(srcName, targetName) != 0);
+            std::string entryForRename = srcName;
+            if (f) {
+                static const std::unordered_map<uint32_t, nm::air::FuncConstBinding> kEmptyIdx;
+                static const std::vector<nm::mali::NmNamedFuncConst> kEmptyNamed;
+                const auto &idxFcs = f->_impl ? f->_impl->func_constants : kEmptyIdx;
+                const auto &namedFcs = f->_impl ? f->_impl->named_func_constants : kEmptyNamed;
+                nm::mali::NmStitchSpecPrep prep{};
+                std::string prepErr;
+                if (!nm::mali::nm_mali_prepare_stitch_specialization(
+                        static_cast<const uint8_t *>(bc.bytes),
+                        static_cast<size_t>(bc.length),
+                        srcName,
+                        idxFcs,
+                        namedFcs,
+                        prep, prepErr,
+                        forceIsolate || hasAlias)) {
+                    if (isWatchedDiagProcess() && gDiagLink.port != 0u) {
+                        static std::atomic<uint32_t> sSpecPrepErr{0u};
+                        if (sSpecPrepErr.fetch_add(1u) < 4u) {
+                            char msg[64];
+                            snprintf(msg, sizeof(msg), "V2_ERR spec_p %.40s", prepErr.c_str());
+                            gDiagLink.streamText(msg, 0x7ffeu);
+                        }
+                    }
+                    if (outFailure) *outFailure = [NSString stringWithUTF8String:(prepErr.empty() ? "stitch constant prep failed" : prepErr.c_str())];
+                    return nil;
+                }
+                if (!prep.actual_entry_name.empty()) entryForRename = prep.actual_entry_name;
+                if (prep.needs_specialization) {
+                    NSString *specWarn = nil, *specFail = nil;
+                    NSData *specMtlb = nmv2CodeGenRequest(15u, prep.request, &specWarn, &specFail);
+                    if (!specMtlb && !prep.alt_request.empty()) {
+                        specWarn = nil; specFail = nil;
+                        specMtlb = nmv2CodeGenRequest(15u, prep.alt_request, &specWarn, &specFail);
+                    }
+                    NSData *specBc = nmv2UnwrapSpecializedBitcode(specMtlb, srcName, prep.actual_entry_name.c_str());
+                    if (!specBc) {
+                        const std::string failStr = specFail.UTF8String ?: "MTLCompiler req15 specialize failed";
+                        if (isWatchedDiagProcess() && gDiagLink.port != 0u) {
+                            static std::atomic<uint32_t> sSpecErr{0u};
+                            if (sSpecErr.fetch_add(1u) < 4u) {
+                                char msg[64];
+                                snprintf(msg, sizeof(msg), "V2_ERR spec15 %.40s", failStr.c_str());
+                                gDiagLink.streamText(msg, 0x7ffeu);
+                            }
+                        }
+                        if (outFailure) *outFailure = [NSString stringWithUTF8String:failStr.c_str()];
+                        return nil;
+                    }
+                    bc = specBc;
                 }
             }
-            if (error) *error = nmv2Error("stitched function has no bitcode");
-            return nil;
+            if (hasAlias) {
+                std::vector<uint8_t> renamedBc;
+                std::string renameErr;
+                if (!nm::mali::nm_mali_rename_air_bitcode_function(
+                        static_cast<const uint8_t *>(bc.bytes),
+                        static_cast<size_t>(bc.length),
+                        entryForRename,
+                        targetName,
+                        renamedBc,
+                        renameErr)) {
+                    if (isWatchedDiagProcess() && gDiagLink.port != 0u) {
+                        static std::atomic<uint32_t> sRenErr{0u};
+                        if (sRenErr.fetch_add(1u) < 4u) {
+                            char msg[64];
+                            snprintf(msg, sizeof(msg), "V2_ERR st_ren %.40s", renameErr.c_str());
+                            gDiagLink.streamText(msg, 0x7ffeu);
+                        }
+                    }
+                    if (outFailure) *outFailure = [NSString stringWithUTF8String:(renameErr.empty() ? "stitch function rename failed" : renameErr.c_str())];
+                    return nil;
+                }
+                bc = [NSData dataWithBytes:renamedBc.data() length:renamedBc.size()];
+            }
+            bool seen = false;
+            for (NSData *existing : uniqueBitcodes) {
+                if ([existing isEqualToData:bc]) { seen = true; break; }
+            }
+            if (!seen) uniqueBitcodes.push_back(bc);
         }
-        pushU32(0x62697463u /* 'bitc' */);
-        pushU32(static_cast<uint32_t>(bc.length));
-        const uint8_t *bb = static_cast<const uint8_t *>(bc.bytes);
-        req.insert(req.end(), bb, bb + bc.length);
-    }
-    /* iPadOS 27 / macOS 27 trailing stitch tags */
-    pushU32(0x6e756d73u /* 'nums' */); pushU32(0u);
-    pushU32(0x7074666du /* 'ptfm' */); pushU32(0u);
-    pushU32(0x61726964u /* 'arid' */); pushU32(0u);
+        pushU32(0x6e756d66u /* 'numf' */);
+        pushU32(static_cast<uint32_t>(uniqueBitcodes.size()));
+        for (NSData *ub : uniqueBitcodes) {
+            pushU32(0x62697463u /* 'bitc' */);
+            pushU32(static_cast<uint32_t>(ub.length));
+            const uint8_t *bb = static_cast<const uint8_t *>(ub.bytes);
+            req.insert(req.end(), bb, bb + ub.length);
+        }
+        /* iPadOS 27 / macOS 27 trailing stitch tags */
+        pushU32(0x6e756d73u /* 'nums' */); pushU32(0u);
+        pushU32(0x7074666du /* 'ptfm' */); pushU32(0u);
+        pushU32(0x61726964u /* 'arid' */); pushU32(0u);
 
-    /* Bounded in-process stitched library cache keyed on SHA-256 of exact request bytes */
-    uint8_t digest[CC_SHA256_DIGEST_LENGTH] = {};
-    CC_SHA256(req.data(), static_cast<CC_LONG>(req.size()), digest);
-    NSData *cacheKey = [NSData dataWithBytes:digest length:sizeof(digest)];
-    {
-        std::lock_guard<std::mutex> lk(_stitchedLibMu);
-        if (_stitchedLibCache) {
-            if (NMV2Library *cached = _stitchedLibCache[cacheKey]) {
-                if (error) *error = nil;
-                return cached;
+        /* Bounded in-process stitched library cache keyed on SHA-256 of exact request bytes */
+        uint8_t digest[CC_SHA256_DIGEST_LENGTH] = {};
+        CC_SHA256(req.data(), static_cast<CC_LONG>(req.size()), digest);
+        NSData *cacheKey = [NSData dataWithBytes:digest length:sizeof(digest)];
+        if (outCacheKey) *outCacheKey = cacheKey;
+        {
+            std::lock_guard<std::mutex> lk(_stitchedLibMu);
+            if (_stitchedLibCache) {
+                if (NMV2Library *cached = _stitchedLibCache[cacheKey]) {
+                    return cached;
+                }
             }
         }
-    }
+        NSString *warnings = nil;
+        return nmv2CodeGenRequest(14u, req, &warnings, outFailure);
+    };
 
-    NSString *warnings = nil, *failure = nil;
-    NSData *metallib = nmv2CodeGenRequest(14u, req, &warnings, &failure);
-    if (!metallib) {
+    NSString *failure = nil;
+    NSData *firstKey = nil, *finalKey = nil;
+    id res = buildAndRunStitch(false, &failure, &firstKey);
+    if (!res && failure && [failure rangeOfString:@"duplicated symbol" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+        failure = nil;
+        res = buildAndRunStitch(true, &failure, &finalKey);
+    }
+    if (!res) {
         if (isWatchedDiagProcess() && gDiagLink.port != 0u) {
             static std::atomic<uint32_t> sStErr{0u};
             if (sStErr.fetch_add(1u) < 4u) {
@@ -8857,13 +9036,19 @@ __attribute__((constructor)) static void nmv2EarlyMacos27EnvInit(void) {
         if (error) *error = nmv2Error(failure.UTF8String ?: "stitched library failed", MTLLibraryErrorCompileFailure, MTLLibraryErrorDomain);
         return nil;
     }
+    if ([res isKindOfClass:[NMV2Library class]]) {
+        if (error) *error = nil;
+        return (NMV2Library *)res;
+    }
+    NSData *metallib = (NSData *)res;
     dispatch_data_t dd = dispatch_data_create(metallib.bytes, metallib.length, nullptr, ^{ (void)metallib; });
     NMV2Library *lib = [self newLibraryWithData:dd error:error];
     if (lib) {
         std::lock_guard<std::mutex> lk(_stitchedLibMu);
         if (!_stitchedLibCache) _stitchedLibCache = [[NSMutableDictionary alloc] init];
-        if (_stitchedLibCache.count >= 128u) [_stitchedLibCache removeAllObjects];
-        _stitchedLibCache[cacheKey] = lib;
+        if (_stitchedLibCache.count >= 256u) [_stitchedLibCache removeAllObjects];
+        if (finalKey && finalKey.length > 0u) _stitchedLibCache[finalKey] = lib;
+        if (firstKey && firstKey.length > 0u) _stitchedLibCache[firstKey] = lib;
     }
     return lib;
 }
@@ -9109,12 +9294,17 @@ static_assert(sizeof(NMV2ImageFilterArgumentSPI) == 24 && sizeof(NMV2ImageFilter
     });
 }
 
-- (id)newComputePipelineStateWithFunction:(id)computeFunction error:(NSError **)error {
+- (id)_nmv2NewComputePipelineWithFunction:(id)computeFunction
+                          linkedFunctions:(id)linkedFunctions
+                               callerAddr:(void *)callerAddr
+                               reflection:(MTLAutoreleasedComputePipelineReflection *)reflection
+                                    error:(NSError **)error {
+    if (reflection) *reflection = nil;
     if (!_dev || ![computeFunction isKindOfClass:[NMV2Function class]]) {
-        if (error) *error = nmv2Error("newComputePipelineStateWithFunction: invalid function");
+        if (error) *error = nmv2Error("newComputePipelineState: invalid compute function");
         return nil;
     }
-    if (isBackboarddProcess() && gDiagLink.port != 0u) {
+    if (!linkedFunctions && isBackboarddProcess() && gDiagLink.port != 0u) {
         static std::atomic<uint32_t> sCpIn{0u};
         const uint32_t cn = sCpIn.fetch_add(1u) + 1u;
         if (cn <= 4u) {
@@ -9125,14 +9315,20 @@ static_assert(sizeof(NMV2ImageFilterArgumentSPI) == 24 && sizeof(NMV2ImageFilter
         }
     }
     const uint64_t pt0 = nmv2NowUs();
+    std::vector<std::shared_ptr<NmMaliFunction>> linkedFns;
+    if (linkedFunctions) {
+        collectLinkedFunctions(linkedFunctions, linkedFns);
+    }
     NmMaliCompileOptions copts{};
     copts.tier2_argbuf = true;
-    copts.virtual_simdgroup_32 = nmv2IsCallerInMpsOrMlFramework(__builtin_return_address(0));
+    copts.virtual_simdgroup_32 = nmv2IsCallerInMpsOrMlFramework(callerAddr);
     copts.use_valhall_mmul = true;
     std::string err;
-    auto pso = _dev->new_compute_pipeline(((NMV2Function *)computeFunction)->_impl, copts, err);
+    auto pso = linkedFns.empty()
+        ? _dev->new_compute_pipeline(((NMV2Function *)computeFunction)->_impl, copts, err)
+        : _dev->new_compute_pipeline(((NMV2Function *)computeFunction)->_impl, linkedFns, copts, err);
     gProfPsoUs.fetch_add(nmv2NowUs() - pt0, std::memory_order_relaxed);
-    if (pso && isBackboarddProcess() && gDiagLink.port != 0u) {
+    if (pso && !linkedFunctions && isBackboarddProcess() && gDiagLink.port != 0u) {
         static std::atomic<uint32_t> sCpOk{0u};
         const uint32_t cn = sCpOk.fetch_add(1u) + 1u;
         if (cn <= 4u) {
@@ -9162,73 +9358,6 @@ static_assert(sizeof(NMV2ImageFilterArgumentSPI) == 24 && sizeof(NMV2ImageFilter
     obj.device = self;
     obj->_impl = std::move(pso);
     obj->_function = (NMV2Function *)computeFunction;
-    if (error) *error = nil;
-    return obj;
-}
-
-- (id)newComputePipelineStateWithFunction:(id)computeFunction
-                                  options:(MTLPipelineOption)options
-                               reflection:(MTLAutoreleasedComputePipelineReflection *)reflection
-                                    error:(NSError **)error {
-    (void)options;
-    if (reflection) *reflection = nil;
-    NMV2ComputePipelineState *pso = [self newComputePipelineStateWithFunction:computeFunction error:error];
-    if (pso && reflection) {
-        *reflection = [pso reflection];
-    }
-    return pso;
-}
-
-- (id)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
-                                      error:(NSError **)error {
-    return [self newComputePipelineStateWithDescriptor:descriptor
-                                               options:MTLPipelineOptionNone
-                                            reflection:nullptr
-                                                 error:error];
-}
-
-- (id)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
-                                    options:(MTLPipelineOption)options
-                                 reflection:(MTLAutoreleasedComputePipelineReflection *)reflection
-                                      error:(NSError **)error {
-    if (reflection) *reflection = nil;
-    if (!_dev || !descriptor || ![descriptor.computeFunction isKindOfClass:[NMV2Function class]]) {
-        if (error) *error = nmv2Error("newComputePipelineStateWithDescriptor: invalid compute function");
-        return nil;
-    }
-    const uint64_t pt0 = nmv2NowUs();
-    std::vector<std::shared_ptr<NmMaliFunction>> linkedFns;
-    collectLinkedFunctions(descriptor.linkedFunctions, linkedFns);
-    NmMaliCompileOptions copts{};
-    copts.tier2_argbuf = true;
-    copts.virtual_simdgroup_32 = nmv2IsCallerInMpsOrMlFramework(__builtin_return_address(0));
-    copts.use_valhall_mmul = true;
-    std::string err;
-    auto pso = _dev->new_compute_pipeline(((NMV2Function *)descriptor.computeFunction)->_impl,
-                                          linkedFns, copts, err);
-    gProfPsoUs.fetch_add(nmv2NowUs() - pt0, std::memory_order_relaxed);
-    if (!pso) {
-        if (nmv2DiagWatchedApp()) {
-            const char *fnName = [((NMV2Function *)descriptor.computeFunction) name].UTF8String ?: "?";
-            nmv2DiagLog("CPSO_DESC FAIL fn=%s err=%s", fnName, err.c_str());
-        }
-        if (gDiagLink.port != 0u) {
-            static std::atomic<uint32_t> sCpsoDErr{0u};
-            if (sCpsoDErr.fetch_add(1u) < 6u) {
-                char msg[64];
-                const char *fnName = [((NMV2Function *)descriptor.computeFunction) name].UTF8String ?: "?";
-                snprintf(msg, sizeof(msg), "V2_ERR cpso %.22s: %.24s", fnName, err.c_str());
-                gDiagLink.streamText(msg, 0x7ffeu);
-            }
-        }
-        if (error) *error = nmv2Error(err);
-        return nil;
-    }
-    NMV2ComputePipelineState *obj = [[NMV2ComputePipelineState alloc] init];
-    obj.device = self;
-    obj->_impl = std::move(pso);
-    obj->_function = (NMV2Function *)descriptor.computeFunction;
-    (void)options;
     if (reflection) {
         *reflection = [obj reflection];
     }
@@ -9236,12 +9365,58 @@ static_assert(sizeof(NMV2ImageFilterArgumentSPI) == 24 && sizeof(NMV2ImageFilter
     return obj;
 }
 
+- (id)newComputePipelineStateWithFunction:(id)computeFunction error:(NSError **)error {
+    return [self _nmv2NewComputePipelineWithFunction:computeFunction
+                                     linkedFunctions:nil
+                                          callerAddr:__builtin_return_address(0)
+                                          reflection:nullptr
+                                               error:error];
+}
+
+- (id)newComputePipelineStateWithFunction:(id)computeFunction
+                                  options:(MTLPipelineOption)options
+                               reflection:(MTLAutoreleasedComputePipelineReflection *)reflection
+                                    error:(NSError **)error {
+    (void)options;
+    return [self _nmv2NewComputePipelineWithFunction:computeFunction
+                                     linkedFunctions:nil
+                                          callerAddr:__builtin_return_address(0)
+                                          reflection:reflection
+                                               error:error];
+}
+
+- (id)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
+                                      error:(NSError **)error {
+    return [self _nmv2NewComputePipelineWithFunction:(descriptor ? descriptor.computeFunction : nil)
+                                     linkedFunctions:(descriptor ? descriptor.linkedFunctions : nil)
+                                          callerAddr:__builtin_return_address(0)
+                                          reflection:nullptr
+                                               error:error];
+}
+
+- (id)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
+                                    options:(MTLPipelineOption)options
+                                 reflection:(MTLAutoreleasedComputePipelineReflection *)reflection
+                                      error:(NSError **)error {
+    (void)options;
+    return [self _nmv2NewComputePipelineWithFunction:(descriptor ? descriptor.computeFunction : nil)
+                                     linkedFunctions:(descriptor ? descriptor.linkedFunctions : nil)
+                                          callerAddr:__builtin_return_address(0)
+                                          reflection:reflection
+                                               error:error];
+}
+
 - (void)newComputePipelineStateWithFunction:(id)computeFunction
                           completionHandler:(MTLNewComputePipelineStateCompletionHandler)completionHandler {
+    void *caller = __builtin_return_address(0);
     MTLNewComputePipelineStateCompletionHandler cb = completionHandler ? [completionHandler copy] : nil;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSError *err = nil;
-        id pso = [self newComputePipelineStateWithFunction:computeFunction error:&err];
+        id pso = [self _nmv2NewComputePipelineWithFunction:computeFunction
+                                           linkedFunctions:nil
+                                                callerAddr:caller
+                                                reflection:nullptr
+                                                     error:&err];
         if (cb) cb(pso, err);
     });
 }
@@ -9249,11 +9424,17 @@ static_assert(sizeof(NMV2ImageFilterArgumentSPI) == 24 && sizeof(NMV2ImageFilter
 - (void)newComputePipelineStateWithFunction:(id)computeFunction
                                     options:(MTLPipelineOption)options
                           completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)completionHandler {
+    (void)options;
+    void *caller = __builtin_return_address(0);
     MTLNewComputePipelineStateWithReflectionCompletionHandler cb = completionHandler ? [completionHandler copy] : nil;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSError *err = nil;
         MTLAutoreleasedComputePipelineReflection refl = nil;
-        id pso = [self newComputePipelineStateWithFunction:computeFunction options:options reflection:&refl error:&err];
+        id pso = [self _nmv2NewComputePipelineWithFunction:computeFunction
+                                           linkedFunctions:nil
+                                                callerAddr:caller
+                                                reflection:&refl
+                                                     error:&err];
         if (cb) cb(pso, refl, err);
     });
 }
@@ -9261,11 +9442,16 @@ static_assert(sizeof(NMV2ImageFilterArgumentSPI) == 24 && sizeof(NMV2ImageFilter
 /* Short-form iPadOS 27 QuartzCore Liquid Glass backdrop selector */
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
                             completionHandler:(MTLNewComputePipelineStateCompletionHandler)completionHandler {
+    void *caller = __builtin_return_address(0);
     MTLComputePipelineDescriptor *snap = [descriptor copy];
     MTLNewComputePipelineStateCompletionHandler cb = completionHandler ? [completionHandler copy] : nil;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSError *err = nil;
-        id pso = [self newComputePipelineStateWithDescriptor:snap options:MTLPipelineOptionNone reflection:nullptr error:&err];
+        id pso = [self _nmv2NewComputePipelineWithFunction:(snap ? snap.computeFunction : nil)
+                                           linkedFunctions:(snap ? snap.linkedFunctions : nil)
+                                                callerAddr:caller
+                                                reflection:nullptr
+                                                     error:&err];
         if (cb) cb(pso, err);
     });
 }
@@ -9273,12 +9459,18 @@ static_assert(sizeof(NMV2ImageFilterArgumentSPI) == 24 && sizeof(NMV2ImageFilter
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
                                       options:(MTLPipelineOption)options
                             completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)completionHandler {
+    (void)options;
+    void *caller = __builtin_return_address(0);
     MTLComputePipelineDescriptor *snap = [descriptor copy];
     MTLNewComputePipelineStateWithReflectionCompletionHandler cb = completionHandler ? [completionHandler copy] : nil;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSError *err = nil;
         MTLAutoreleasedComputePipelineReflection refl = nil;
-        id pso = [self newComputePipelineStateWithDescriptor:snap options:options reflection:&refl error:&err];
+        id pso = [self _nmv2NewComputePipelineWithFunction:(snap ? snap.computeFunction : nil)
+                                           linkedFunctions:(snap ? snap.linkedFunctions : nil)
+                                                callerAddr:caller
+                                                reflection:&refl
+                                                     error:&err];
         if (cb) cb(pso, refl, err);
     });
 }

@@ -132,7 +132,7 @@ if [ "$HAS_GLUE" = "0" ] && [ "$HAS_CR" = "0" ]; then
     exit 0
 fi
 
-echo "[4/5] 检测到异常（黏连=$HAS_GLUE, CRLF=$HAS_CR），正在无损修复..."
+echo "[4/5] 检测到异常（黏连=${HAS_GLUE}, CRLF=${HAS_CR}），正在无损修复..."
 
 FIXED="$TMP_DIR/unixnu.toml.fixed"
 # 去掉可能残留的 CR，再把任意非行首黏连的 [[entry]] 拆回独立新行

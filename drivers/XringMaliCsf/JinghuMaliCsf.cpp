@@ -2455,6 +2455,20 @@ void XringMaliCsf::publishAgxAccelerator()
         }
     }
     if (sgxNode) sgxNode->release();
+    /* Stage 2Q: Publish 4-byte little-endian OSData "vendor-id" (0x13B5 ARM Ltd.) and "device-id"
+     * (devInfo_.gpu_id = 0xD8300015 Immortalis-G925) on AGXAccelerator's direct parent ("sgx") and
+     * XringMaliCsf. On macOS, both Chromium Dawn (PhysicalDeviceMTL.mm:GetDeviceIORegistryPCIInfo)
+     * and ANGLE (SystemInfo_macos.mm:GetVendorIDFromMetalDeviceRegistryID) inspect the direct parent
+     * of AGXAccelerator for 4-byte CFData "vendor-id"; without it, Dawn throws "Failed to find
+     * vendor id with the device" and breaks WebGPU + Skia Graphite, while ANGLE reports (NULL). */
+    uint32_t pciVendorId = 0x13B5u;
+    uint32_t pciDeviceId = devInfo_.gpu_id ? devInfo_.gpu_id : 0xD8300015u;
+    attachParent->setProperty("vendor-id", &pciVendorId, sizeof(pciVendorId));
+    attachParent->setProperty("device-id", &pciDeviceId, sizeof(pciDeviceId));
+    if (attachParent != this) {
+        this->setProperty("vendor-id", &pciVendorId, sizeof(pciVendorId));
+        this->setProperty("device-id", &pciDeviceId, sizeof(pciDeviceId));
+    }
     if (!accel->attach(attachParent)) {
         accel->release();
         printf("[XRING_MALI] FAIL: AGXAccelerator attach failed\n");
