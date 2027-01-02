@@ -160,6 +160,7 @@ struct Mt2TouchState {
     uint32_t last_ms;
     uint16_t prev_mask;
     uint8_t prev_button;
+    uint8_t has_ts;
     uint32_t last_position[15];
 };
 
@@ -170,7 +171,9 @@ static inline uint16_t mt2_read_le16(const uint8_t *p)
 
 static inline void mt2_timestamp(struct Mt2Input *report, uint32_t ms)
 {
-    report->timestamp[0] = (uint8_t)((ms << 3) | 4u);
+    // Bit 0 is deviceButtonState; keep bit 2 (hostClickEnabled) clear so macOS
+    // consumes the keyboard's physical click state directly instead of Force Touch.
+    report->timestamp[0] = (uint8_t)((ms << 3) | (report->button & 1u));
     report->timestamp[1] = (uint8_t)(ms >> 5);
     report->timestamp[2] = (uint8_t)(ms >> 13);
 }
@@ -207,6 +210,7 @@ static inline __attribute__((always_inline)) void mt2_publish_tp27(
         int32_t my = 2603 - (int32_t)((y * 156865u) >> 16);
         uint32_t pressure = report.button ? 120u : mt2_read_le16(contact + 2) >> 3;
         if (pressure < 10u) pressure = 10u;
+        if (!report.button && pressure > 50u) pressure = 50u;
         if (pressure > 120u) pressure = 120u;
 
         bool continued = (state->prev_mask & (1u << id)) != 0u;
@@ -232,9 +236,14 @@ static inline __attribute__((always_inline)) void mt2_publish_tp27(
     }
 
     if (!count && !report.button && !state->prev_button) return;
-    if (!state->start_ns) state->start_ns = ns;
-    uint32_t ms = (uint32_t)((ns - state->start_ns) / 1000000u);
-    if ((int32_t)(ms - state->last_ms) < 0) ms = state->last_ms;
+    if (!state->has_ts) {
+        state->start_ns = ns;
+        state->has_ts = 1u;
+        state->last_ms = 0u;
+    }
+    uint32_t ms = (uint32_t)((ns >= state->start_ns ? (ns - state->start_ns) : 0u) / 1000000u);
+    if (state->has_ts == 2u && (int32_t)(ms - state->last_ms) <= 0) ms = state->last_ms + 1u;
+    state->has_ts = 2u;
     bool active = current || report.button;
     report.active = active ? 3u : 2u;
     mt2_timestamp(&report, ms);
@@ -246,6 +255,7 @@ static inline __attribute__((always_inline)) void mt2_publish_tp27(
         mt2_timestamp(&report, ++ms);
         send(device, &report, length);
         for (unsigned i = 0; i < count; ++i) report.fingers[i].position &= 0x03FFFFFFu;
+        mt2_timestamp(&report, ++ms);
         send(device, &report, length);
         mt2_timestamp(&report, ++ms);
         send(device, &report, 12u);
